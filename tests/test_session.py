@@ -155,6 +155,23 @@ async def test_stall_warns_and_falls_back_once(tmp_path, caplog):
 
 
 @pytest.mark.asyncio
+async def test_stall_after_speech_ends_the_turn_without_raising(tmp_path):
+    async def complete(provider, messages, turn):
+        yield "Hello, "
+        await asyncio.sleep(0.2)
+        yield "friend."
+
+    session = _session(complete, gap=0.05, tmp_path=tmp_path)
+    turn = session.start_turn("hi")
+    texts = []
+    async for segment in session.iter_segments(turn):
+        texts.append(segment.text)
+    assert texts[0] == "Hello,"
+    assert turn.task is not None
+    await turn.task
+
+
+@pytest.mark.asyncio
 async def test_429_retries_once_with_capped_backoff(tmp_path):
     calls = {"n": 0}
 

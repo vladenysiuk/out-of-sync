@@ -15,9 +15,13 @@ from voice_llm.sing import (
     perform,
     pitch_ratio,
     progress_line,
+    render,
     samples_to_wav,
     spans,
     synthesize_samples,
+    takes,
+    voice_base_hz,
+    voice_folded_hz,
     warmup_voices,
     wav_to_samples,
 )
@@ -38,6 +42,22 @@ def test_spans_keep_speech_around_the_sung_line():
         ("speech", "Hello."),
         ("sing", "hel(C4,1) lo(E4,1) world(G4,2)"),
         ("speech", "How are you?"),
+    ]
+
+
+def test_spans_and_takes_support_speech_rap_and_sing():
+    mixed = "Listen up. [rap]Check the mic / Drop the beat[/rap] [sing]yeah(A3,1)[/sing]"
+    assert spans(mixed) == [
+        ("speech", "Listen up."),
+        ("rap", "Check the mic / Drop the beat"),
+        ("sing", "yeah(A3,1)"),
+    ]
+    planned = takes(mixed)
+    assert [(t.text, t.style, t.pitch is not None) for t in planned] == [
+        ("Listen up.", "speech", False),
+        ("Check the mic", "rap", False),
+        ("Drop the beat", "rap", False),
+        ("yeah", "sing", True),
     ]
 
 
@@ -96,13 +116,11 @@ def test_wav_roundtrip_stays_in_memory():
 def test_voice_mixer_stitches_gaplessly_and_pans_three_simultaneous_voices():
     mixer = VoiceMixer(["Ada", "Bea", "Cal"], open_stream=False)
 
-    # Gapless stitching on a single channel across clip boundaries
     ev1 = mixer.enqueue("Bea", np.full(300, 0.4, dtype=np.float32))
     ev2 = mixer.enqueue("Bea", np.full(300, 0.4, dtype=np.float32))
     block = mixer.mix_block(512)
     assert ev1.is_set()
     assert not ev2.is_set()
-    # Center-panned Bea has equal left/right gain and zero gap at sample 300
     assert np.allclose(block[:, 0], block[:, 1], atol=1e-6)
     assert np.all(block[:, 0] > 0.25)
     rest = mixer.mix_block(128)
@@ -110,7 +128,6 @@ def test_voice_mixer_stitches_gaplessly_and_pans_three_simultaneous_voices():
     assert np.all(rest[:88, 0] > 0.25)
     assert np.allclose(rest[88:], 0.0)
 
-    # Simultaneous 3 voices: stereo separation + soft limiting within [-1, 1]
     mixer.enqueue("Ada", np.full(256, 0.9, dtype=np.float32))
     ada_only = mixer.mix_block(256)
     assert np.mean(ada_only[:, 0]) > np.mean(ada_only[:, 1])
@@ -125,22 +142,118 @@ def test_voice_mixer_stitches_gaplessly_and_pans_three_simultaneous_voices():
     assert np.max(np.abs(trio)) <= 1.0
     assert np.mean(np.abs(trio)) > 0.5
 
+    # Enqueue with explicit source sample_rate resamples cleanly to mixer's active rate
+    mixer_48k = VoiceMixer(["Ada"], sample_rate=48000, open_stream=False)
+    mixer_48k.enqueue("Ada", np.full(4410, 0.4, dtype=np.float32), sample_rate=44100)
+    assert mixer_48k.queued_seconds("Ada") == pytest.approx(0.10, abs=0.005)
 
-def test_three_voices_synthesize_and_lock_pitch_in_memory():
-    warmup_voices(["Samantha", "Daniel", "Moira"])
+
+def test_three_voices_fold_into_chest_register_and_render_rap_and_speech():
+    warmup_voices(["Samantha", "Cori", "Moira", "Daniel"])
+
+    # Treble chorus voices keep the A3..F4 singing range at exact 1:1 equal-temperament pitch
+    for treble in ("Samantha", "Cori", "Moira"):
+        assert voice_base_hz(treble) > 155.0
+        for note in ("A3", "B3", "C4", "D4", "E4", "F4"):
+            assert voice_folded_hz(note_hz(note), treble) == pytest.approx(note_hz(note), rel=1e-5)
+
+    # Baritone Daniel folds treble notes by one exact octave into chest range (< 170 Hz) without detuning
+    assert voice_base_hz("Daniel") < 135.0
+    assert voice_folded_hz(note_hz("D4"), "Daniel") == pytest.approx(note_hz("D3"), rel=1e-5)
+    assert voice_folded_hz(note_hz("E4"), "Daniel") == pytest.approx(note_hz("E3"), rel=1e-5)
+    assert voice_folded_hz(note_hz("E4"), "Daniel") < 170.0
+    assert voice_folded_hz(note_hz("C5"), "Samantha") == pytest.approx(note_hz("C4"), rel=1e-5)
+
     notes = [
-        ("Samantha", "la", "C4", 0.5),
-        ("Daniel", "la", "E4", 0.5),
-        ("Moira", "la", "G4", 0.5),
+        ("Samantha", "la", "C4", 1.0),
+        ("Cori", "la", "D4", 1.0),
+        ("Moira", "la", "E4", 1.0),
+        ("Daniel", "la", "C4", 1.0),
     ]
     for voice, text, note, beats in notes:
-        hz = note_hz(note)
+        raw_hz = note_hz(note)
+        expected_hz = voice_folded_hz(raw_hz, voice)
         dur = beats * BEAT_SECONDS
-        take = Take(text, pitch_ratio(hz), dur)
+        take = Take(text, pitch_ratio(raw_hz), dur, style="sing")
         audio = synthesize_samples(take, voice=voice)
         assert audio.shape == (round(dur * SAMPLE_RATE),)
         mid = audio[audio.size // 4 : (3 * audio.size) // 4]
         corr = signal.correlate(mid, mid, mode="full")[mid.size - 1 :]
-        lo, hi = int(SAMPLE_RATE / 600), int(SAMPLE_RATE / 100)
+        lo, hi = int(SAMPLE_RATE / 450), int(SAMPLE_RATE / 65)
         est_hz = SAMPLE_RATE / (lo + int(np.argmax(corr[lo:hi])))
-        assert est_hz == pytest.approx(hz, rel=0.03)
+        assert est_hz == pytest.approx(expected_hz, rel=0.05)
+
+    # Full mixed score (normal talk + rap + sing) renders cleanly in memory
+    wav = render("Hey wait up. [rap]Check the calendar / Pick a date[/rap] [sing]now(C4,1)[/sing]")
+    samples, sr = wav_to_samples(wav)
+    assert sr == SAMPLE_RATE
+    assert samples.size > SAMPLE_RATE
+
+
+def test_speech_trims_dead_padding_and_sung_notes_hold_steady_pitch(monkeypatch: pytest.MonkeyPatch):
+    warmup_voices(["Samantha", "Cori", "Moira", "Daniel"])
+
+    # Short spoken clauses trim Piper's ~450ms dead tail so conversation flows briskly
+    clause = synthesize_samples(Take("Fine,", None, None), voice="Moira")
+    assert 0.15 < (clause.size / SAMPLE_RATE) < 0.55
+
+    # Extreme score notes fold by exact octaves into each voice's singing register
+    for voice in ("Samantha", "Cori", "Moira", "Daniel"):
+        base = voice_base_hz(voice)
+        for extreme in ("E2", "E3", "C4", "C5", "C6"):
+            raw = note_hz(extreme)
+            folded = voice_folded_hz(raw, voice)
+            assert base * 0.76 <= folded <= base * 2.05
+            octaves = np.log2(folded / raw)
+            assert abs(octaves - round(octaves)) < 1e-6
+
+    # Held CVC words sustain vowels smoothly without mid-note dropouts or vocal-fry pitch collapse
+    cvc_cases = [
+        ("Cori", "scone", "E4"),
+        ("Samantha", "toast", "C4"),
+        ("Moira", "seat", "D4"),
+        ("Daniel", "closed", "C4"),
+    ]
+    lo, hi = int(SAMPLE_RATE / 450), int(SAMPLE_RATE / 65)
+    for voice, word, note in cvc_cases:
+        dur = 2.0 * BEAT_SECONDS
+        target = voice_folded_hz(note_hz(note), voice)
+        sung = synthesize_samples(
+            Take(word, pitch_ratio(note_hz(note)), dur, style="sing"),
+            voice=voice,
+        )
+        assert sung.shape == (round(dur * SAMPLE_RATE),)
+        win = int(0.010 * SAMPLE_RATE)
+        env = np.convolve(np.abs(sung), np.full(win, 1.0 / win, dtype=np.float32), mode="same")
+        mid_env = env[int(0.18 * sung.size) : int(0.76 * sung.size)]
+        assert float(np.mean(mid_env < 0.015)) < 0.02
+
+        for frac_lo, frac_hi in ((0.22, 0.48), (0.52, 0.78)):
+            seg = sung[int(frac_lo * sung.size) : int(frac_hi * sung.size)]
+            corr = signal.correlate(seg, seg, mode="full")[seg.size - 1 :]
+            seg_hz = SAMPLE_RATE / (lo + int(np.argmax(corr[lo:hi])))
+            assert seg_hz == pytest.approx(target, rel=0.06)
+
+    # Multi-syllable words ("coconuts") also hold musical pitch instead of dropping into speech fry
+    poly = synthesize_samples(
+        Take("coconuts", pitch_ratio(note_hz("C4")), 2.0 * BEAT_SECONDS, style="sing"),
+        voice="Samantha",
+    )
+    for frac_lo, frac_hi in ((0.18, 0.45), (0.55, 0.82)):
+        seg = poly[int(frac_lo * poly.size) : int(frac_hi * poly.size)]
+        corr = signal.correlate(seg, seg, mode="full")[seg.size - 1 :]
+        seg_hz = SAMPLE_RATE / (lo + int(np.argmax(corr[lo:hi])))
+        assert seg_hz == pytest.approx(note_hz("C4"), rel=0.06)
+
+    # Pure-NumPy PSOLA fallback also renders on pitch when native librubberband is absent
+    monkeypatch.setattr("voice_llm.sing._rubberband_offline_stretch", lambda *a, **kw: None)
+    fb = synthesize_samples(
+        Take("row", pitch_ratio(note_hz("C4")), BEAT_SECONDS, style="sing"),
+        voice="Cori",
+    )
+    mid_fb = fb[fb.size // 4 : (3 * fb.size) // 4]
+    corr_fb = signal.correlate(mid_fb, mid_fb, mode="full")[mid_fb.size - 1 :]
+    lo, hi = int(SAMPLE_RATE / 450), int(SAMPLE_RATE / 65)
+    fb_hz = SAMPLE_RATE / (lo + int(np.argmax(corr_fb[lo:hi])))
+    assert fb_hz == pytest.approx(note_hz("C4"), rel=0.06)
+

@@ -16,6 +16,37 @@ voice = "prompts/system.txt"
 
 [chorus]
 names = ["Ada", "Bea", "Cal"]
-voices = ["Samantha", "Daniel", "Moira"]
+voices = ["Samantha", "Cori", "Moira"]
 # Set simultaneous = true (or pass --simultaneous) to have all 3 voices sing at once.
 # simultaneous = true
+
+[stage]
+enabled = true
+# Open the webcam mirror so hats and glasses can sit on your face.
+# camera = true
+# Optional VRM roster. A catalog name (vita, shibu, shino), a local .vrm path,
+# or a URL. Omitted names cycle through the CC0 defaults.
+# models = ["vita", "shibu", "shino"]
+
+[[stage.props]]
+name = "Ada"
+prop = "hat"
+
+[[stage.props]]
+name = "Bea"
+prop = "glasses"
+
+[listen]
+# Set enabled = true (or pass --voice-input / --mic) to speak via microphone VAD + STT.
+# Chorus voice output (TTS) is always enabled regardless of this setting.
+enabled = false
+model = "nemo-parakeet-tdt-0.6b-v2"
+quantization = "int8"
+vad_threshold = 0.55
+silence_ms = 1000
+# macOS VoiceProcessingIO removes this machine's speakers and steady room noise
+# from the microphone. Set voice_processing = false to use the raw microphone.
+voice_processing = true
+# Optional microphone device name or index (defaults to system input device).
+# device = "MacBook Pro Microphone"
+

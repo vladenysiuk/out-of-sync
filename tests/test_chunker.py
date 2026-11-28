@@ -1,5 +1,5 @@
 from voice_llm.chunker import Chunker
-from voice_llm.markup import parse_sing
+from voice_llm.markup import parse_rap, parse_sing
 
 
 def feed(text: str, pieces: list[str] | None = None) -> list:
@@ -104,3 +104,16 @@ def test_parse_sing_notes():
         ("hel", "C4", 1.0),
         ("lo", "E4", 1.0),
     ]
+
+
+def test_rap_block_flushes_bar_by_bar_as_tokens_stream():
+    chunker = Chunker(sing_flush="note")
+    first = chunker.push("[rap]Check the group chat / Party in ")
+    assert [(s.kind, s.text) for s in first] == [("rap", "Check the group chat")]
+    rest = chunker.push("June[/rap] Deal.")
+    assert [(s.kind, s.text) for s in rest] == [
+        ("rap", "Party in June"),
+        ("speech", "Deal."),
+    ]
+    assert chunker.finish() == []
+    assert parse_rap("one two / three four") == [("one two", None), ("three four", None)]

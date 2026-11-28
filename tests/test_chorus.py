@@ -45,7 +45,7 @@ def test_identity_names_the_singer():
     assert text.startswith("Sing.")
     assert "You are Bea." in text
     assert "The other speakers are Ada, Cal." in text
-    assert "Sing only your own next line." in text
+    assert "Reply with only your own next line." in text
 
 
 def test_turn_messages_keep_the_latest_chunks():
@@ -64,6 +64,19 @@ def test_markup_wraps_flushed_syllables():
         Segment("sing", "lo(E4,1)", "happy", 1),
     ]
     assert markup_from_segments(segments) == "[emotion=happy] [sing]hel(C4,1) lo(E4,1)[/sing]"
+
+
+def test_markup_rebuilds_mixed_speech_rap_and_sing():
+    segments = [
+        Segment("speech", "Hold up.", "excited", 0),
+        Segment("rap", "Check the mic", "excited", 1),
+        Segment("rap", "Drop the beat", "excited", 2),
+        Segment("sing", "yeah(A3,1)", "excited", 3),
+    ]
+    assert (
+        markup_from_segments(segments)
+        == "[emotion=excited] Hold up. [rap]Check the mic / Drop the beat[/rap] [sing]yeah(A3,1)[/sing]"
+    )
 
 
 @pytest.mark.asyncio

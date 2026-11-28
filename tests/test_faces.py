@@ -1,0 +1,704 @@
+import asyncio
+import json
+import time
+
+import numpy as np
+import pytest
+
+from voice_llm.chorus import Utterance, _play_utterance, parse_args
+from voice_llm.config import load_config
+from voice_llm.faces import DEFAULT_SOCKETS, FaceCue, FaceStage, viseme_for, viseme_for_phoneme
+from voice_llm.sing import SAMPLE_RATE, MouthPlan, VisemeSpan, VoiceMixer, fit_viseme_spans, samples_to_wav
+
+
+@pytest.mark.parametrize(
+    ("text", "viseme"),
+    [
+        ("", "rest"),
+        ("la", "aa"),
+        ("see", "ee"),
+        ("head", "ee"),
+        ("hi", "ih"),
+        ("hope", "oh"),
+        ("you", "ou"),
+        ("mm", "mm"),
+        ("go", "oh"),
+    ],
+)
+def test_viseme_follows_the_vowel(text: str, viseme: str) -> None:
+    assert viseme_for(text) == viseme
+
+
+@pytest.mark.parametrize(
+    ("phoneme", "viseme"),
+    [
+        ("ɑ", "aa"),
+        ("æ", "aa"),
+        ("ʌ", "aa"),
+        ("ɛ", "ee"),
+        ("ə", "ee"),
+        ("ɪ", "ih"),
+        ("ɔ", "oh"),
+        ("ʊ", "ou"),
+        ("p", "mm"),
+        ("b", "mm"),
+        ("m", "mm"),
+        ("s", "ih"),
+    ],
+)
+def test_phoneme_maps_to_a_mouth_shape(phoneme: str, viseme: str) -> None:
+    mapped = viseme_for_phoneme(phoneme)
+    assert mapped is not None
+    assert mapped[0] == viseme
+    if phoneme == "s":
+        assert mapped[1] < 1
+    if viseme == "mm":
+        assert mapped[1] == 1
+    assert viseme_for_phoneme("^") is None
+    assert viseme_for_phoneme("ˈ") is None
+
+
+def test_stretch_keeps_phoneme_order_after_a_trim() -> None:
+    spans = fit_viseme_spans(
+        [("b", 1600), ("ɑ", 8000), ("k", 1600)],
+        sample_rate=16000,
+        trim_start=800,
+        trim_end=11200,
+        stretched_seconds=0.8,
+        total_seconds=1.0,
+    )
+    assert [span.viseme for span in spans] == ["mm", "aa", "ih"]
+    assert spans[0].start == pytest.approx(0.0)
+    assert spans[0].duration == pytest.approx(0.8 * (800 / 10400))
+    assert spans[1].start == pytest.approx(spans[0].duration)
+    assert spans[-1].start + spans[-1].duration == pytest.approx(0.8)
+
+
+def test_timeline_reports_the_viseme_active_now() -> None:
+    stage = FaceStage(["Ada"])
+    stage.schedule(
+        "Ada",
+        [
+            (FaceCue("aa", "happy", 1.2), 0.0, 0.3, 1.0),
+            (FaceCue("mm", "happy", 1.2), 0.3, 0.1, 1.0),
+        ],
+    )
+    shown = stage.snapshot()["heads"][0]
+    assert shown["viseme"] == "aa"
+    assert shown["singing"] is True
+    assert shown["weight"] == 1.0
+    assert [event["viseme"] for event in shown["timeline"]] == ["aa", "mm"]
+    assert shown["timeline"][1]["t"] == pytest.approx(0.3, abs=0.05)
+    assert "now" in stage.snapshot()
+
+
+def test_state_lists_sockets_and_props() -> None:
+    stage = FaceStage(["Ada", "Bea", "Cal"], {"Ada": ["hat"], "Bea": ["glasses"]})
+    status, content_type, body = stage.handle("/state")
+    assert status == 200
+    assert content_type.startswith("application/json")
+    payload = json.loads(body)
+    heads = {head["name"]: head for head in payload["heads"]}
+    assert heads["Ada"]["props"] == ["hat"]
+    assert heads["Bea"]["props"] == ["glasses"]
+    assert heads["Cal"]["props"] == []
+    assert heads["Ada"]["model"] == "/models/0.vrm"
+    assert heads["Bea"]["model"] == "/models/1.vrm"
+    assert heads["Cal"]["model"] == "/models/2.vrm"
+    assert heads["Ada"]["model_id"] == "vita"
+    assert heads["Bea"]["model_id"] == "shibu"
+    assert heads["Cal"]["model_id"] == "shino"
+    assert heads["Ada"]["sockets"] == DEFAULT_SOCKETS.as_dict()
+    assert heads["Ada"]["sockets"]["crown"] == [0.0, 0.55, -0.32]
+    assert heads["Ada"]["sockets"]["nose_bridge"] == [0.0, 0.0, 0.0]
+    assert heads["Ada"]["sockets"]["left_ear"] == [-0.55, 0.05, -0.42]
+    assert heads["Ada"]["sockets"]["right_ear"] == [0.55, 0.05, -0.42]
+    assert heads["Ada"]["viseme"] == "rest"
+    assert payload["listening"] is False
+    assert payload["user_text"] is None
+    assert payload["you"]["name"] == "You"
+    assert payload["you"]["props"] == []
+    assert payload["camera"] is False
+    assert payload["prop_catalog"]["hats"] == ["hat", "top_hat", "beanie", "wizard_hat", "beret"]
+    assert payload["prop_catalog"]["eyewear"] == ["glasses", "sunglasses"]
+    page_status, _, page = stage.handle("/")
+    assert page_status == 200
+    assert b"<canvas" in page
+    assert b"three-vrm" in page
+    assert b'id="wardrobe"' in page
+    assert b'id="pip"' in page
+    assert b"tasks-vision" in page
+    assert stage.handle("/missing")[0] == 404
+    assert stage.handle("/models/9.vrm")[0] == 404
+
+
+def test_show_holds_a_syllable_then_rests() -> None:
+    stage = FaceStage(["Ada"], {"Ada": ["hat"]})
+    stage.show("Ada", FaceCue("aa", "happy", 1.2), delay=0, duration=0.05)
+    shown = stage.snapshot()["heads"][0]
+    assert shown["viseme"] == "aa"
+    assert shown["emotion"] == "happy"
+    assert shown["pitch"] == 1.2
+    assert shown["singing"] is True
+    time.sleep(0.15)
+    rested = stage.snapshot()["heads"][0]
+    assert rested["viseme"] == "rest"
+    assert rested["singing"] is False
+    assert rested["emotion"] == "happy"
+    stage.set_listening(True, user_text="hello")
+    listening = stage.snapshot()
+    assert listening["listening"] is True
+    assert listening["user_text"] == "hello"
+    stage.show("Ada", FaceCue("ee", "sad", 0.8), delay=10, duration=10)
+    stage.reset_heads()
+    reset = stage.snapshot()["heads"][0]
+    assert reset["viseme"] == "rest"
+    assert reset["singing"] is False
+    assert reset["pitch"] is None
+    stage.close()
+
+
+def test_stage_serves_a_local_vrm(tmp_path) -> None:
+    model = tmp_path / "ada.vrm"
+    model.write_bytes(b"glTF-vrm")
+    stage = FaceStage(["Ada"], models=["ada.vrm"], root=tmp_path, vrm_dir=tmp_path / "cache")
+    status, content_type, body = stage.handle("/models/0.vrm")
+    assert status == 200
+    assert content_type == "model/gltf-binary"
+    assert body == b"glTF-vrm"
+    assert stage.snapshot()["heads"][0]["model_id"] == "ada.vrm"
+    missing = FaceStage(["Ada"], models=["missing.vrm"], root=tmp_path, vrm_dir=tmp_path / "cache")
+    assert missing.handle("/models/0.vrm")[0] == 404
+
+
+def test_stage_settings_round_trip(tmp_path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[stage]\nenabled = false\n\n[[stage.props]]\nname = "Cal"\nprop = "hat"\n'
+    )
+    config = load_config(path, tmp_path)
+    assert config.stage_enabled is False
+    assert config.stage_props == [("Cal", "hat")]
+    assert config.stage_models is None
+
+    wardrobe = tmp_path / "wardrobe.toml"
+    wardrobe.write_text(
+        "\n".join(
+            [
+                "[stage]",
+                'models = ["beanie-singer.vrm", "shino"]',
+                "[[stage.props]]",
+                'name = "Ada"',
+                'prop = "top_hat"',
+                "[[stage.props]]",
+                'name = "Bea"',
+                'prop = "beanie"',
+                "[[stage.props]]",
+                'name = "Cal"',
+                'prop = "wizard_hat"',
+                "[[stage.props]]",
+                'name = "Ada"',
+                'prop = "beret"',
+                "[[stage.props]]",
+                'name = "Bea"',
+                'prop = "sunglasses"',
+            ]
+        )
+    )
+    dressed = load_config(wardrobe, tmp_path)
+    assert dressed.stage_models == ["beanie-singer.vrm", "shino"]
+    assert dressed.stage_props == [
+        ("Ada", "top_hat"),
+        ("Bea", "beanie"),
+        ("Cal", "wizard_hat"),
+        ("Ada", "beret"),
+        ("Bea", "sunglasses"),
+    ]
+
+    broken = tmp_path / "broken.toml"
+    broken.write_text('[stage]\n[[stage.props]]\nname = "Ada"\nprop = "crown"\n')
+    with pytest.raises(ValueError, match="unknown stage prop"):
+        load_config(broken, tmp_path)
+
+
+def test_user_props_and_category_slots() -> None:
+    stage = FaceStage(
+        ["Ada", "Bea"],
+        {"Ada": ["hat", "glasses"], "You": ["beret"], "me": ["sunglasses"]},
+        camera=True,
+    )
+    shown = stage.snapshot()
+    assert shown["camera"] is True
+    assert shown["you"]["props"] == ["beret", "sunglasses"]
+    assert shown["heads"][0]["props"] == ["hat", "glasses"]
+
+    dressed = stage.set_prop("Ada", "wizard_hat", action="add")
+    assert dressed["Ada"] == ["glasses", "wizard_hat"]
+    assert dressed["You"] == ["beret", "sunglasses"]
+    removed = stage.set_prop("ada", "wizard_hat")
+    assert removed["Ada"] == ["glasses"]
+
+    everyone = stage.set_prop("all", "beanie", action="add")
+    assert everyone["You"] == ["sunglasses", "beanie"]
+    assert everyone["Ada"] == ["glasses", "beanie"]
+    assert everyone["Bea"] == ["beanie"]
+    cleared = stage.set_prop("You", "glasses", action="clear")
+    assert cleared["You"] == ["beanie"]
+    assert stage.set_prop("me", action="clear")["You"] == []
+    assert stage.set_prop("Ada", "hat", action="clear")["Ada"] == ["glasses"]
+
+    with pytest.raises(ValueError, match="unknown stage target"):
+        stage.set_prop("Nope", "hat")
+    with pytest.raises(ValueError, match="unknown stage prop"):
+        stage.set_prop("Ada", "crown")
+
+    schema = stage.prop_tool_definition()
+    assert schema["function"]["name"] == "set_stage_prop"
+    targets = schema["function"]["parameters"]["properties"]["target"]["enum"]
+    assert targets == ["You", "Ada", "Bea", "all"]
+    assert stage.call_prop_tool({"target": "Bea", "prop": "sunglasses", "action": "add"})["Bea"] == [
+        "beanie",
+        "sunglasses",
+    ]
+
+
+def test_props_post_updates_the_snapshot() -> None:
+    stage = FaceStage(["Ada"], {"Ada": ["hat"]})
+    status, content_type, body = stage.handle_post(
+        "/props",
+        b'{"target":"me","prop":"top_hat","action":"add"}',
+    )
+    assert status == 200
+    assert content_type.startswith("application/json")
+    payload = json.loads(body)
+    assert payload["you"]["props"] == ["top_hat"]
+    assert payload["heads"][0]["props"] == ["hat"]
+
+    missing, _, error = stage.handle_post("/props", b'{"target":"Nope","prop":"hat"}')
+    assert missing == 400
+    assert "unknown stage target" in json.loads(error)["error"]
+    assert stage.handle_post("/props", b"{")[0] == 400
+    assert stage.handle_post("/other", b"{}")[0] == 404
+
+
+def test_props_post_over_http() -> None:
+    import urllib.error
+    import urllib.request
+
+    stage = FaceStage(["Cal"], camera=True)
+    base_url = stage.start(open_browser=False)
+    try:
+        request = urllib.request.Request(
+            f"{base_url}props",
+            data=b'{"target":"Cal","prop":"beret"}',
+            method="POST",
+        )
+        with urllib.request.urlopen(request) as response:
+            payload = json.loads(response.read())
+        assert response.status == 200
+        assert payload["heads"][0]["props"] == ["beret"]
+        assert payload["camera"] is True
+
+        rejected = urllib.request.Request(
+            f"{base_url}props",
+            data=b'{"target":"Cal","prop":"crown"}',
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(rejected)
+        assert caught.value.code == 400
+    finally:
+        stage.close()
+
+
+def test_stage_camera_config_and_flags(tmp_path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[stage]\ncamera = true\n\n[[stage.props]]\nname = "You"\nprop = "beret"\n'
+    )
+    config = load_config(path, tmp_path)
+    assert config.stage_camera is True
+    assert ("You", "beret") in config.stage_props
+
+    enabled, _topic, _limit = parse_args(["--camera"])
+    assert enabled.stage_camera is True
+    disabled, _topic, _limit = parse_args(["--camera", "--no-camera"])
+    assert disabled.stage_camera is False
+
+
+def test_no_stage_flag_disables_the_page() -> None:
+    config, _topic, _limit = parse_args(["--no-stage"])
+    assert config.stage_enabled is False
+    enabled, _topic, _limit = parse_args([])
+    assert enabled.stage_enabled is True
+    assert ("Ada", "hat") in enabled.stage_props
+    assert ("Bea", "glasses") in enabled.stage_props
+
+
+class _RecordingStage(FaceStage):
+    def __init__(self, names: list[str]) -> None:
+        super().__init__(names, {"Ada": ["hat"]})
+        self.events: list[tuple[float, float, str]] | None = None
+
+    def schedule(self, name: str, events) -> None:
+        self.events = [
+            (item[1], item[2], item[0].viseme)
+            for item in events
+        ]
+        super().schedule(name, events)
+
+
+@pytest.mark.asyncio
+async def test_cue_delay_matches_audio_already_queued() -> None:
+    """The second phoneme waits out queued audio, output latency, and its own start."""
+    tone = samples_to_wav(np.full(SAMPLE_RATE // 2, 0.2, dtype=np.float32), SAMPLE_RATE)
+    mixer = VoiceMixer(["Ada"], open_stream=False)
+    mixer.enqueue_wav("Ada", tone)
+    stage = _RecordingStage(["Ada"])
+    utterance = Utterance("Ada")
+    utterance.clips.put_nowait(tone)
+    utterance.clips.put_nowait(None)
+    utterance.cues.put_nowait(
+        MouthPlan(
+            "calm",
+            1.1,
+            (
+                VisemeSpan("oh", 0.0, 0.25),
+                VisemeSpan("mm", 0.25, 0.25),
+            ),
+        )
+    )
+    utterance.cues.put_nowait(None)
+
+    task = asyncio.create_task(
+        _play_utterance(utterance, lambda _wav: None, mixer=mixer, stage=stage)
+    )
+    deadline = time.monotonic() + 2
+    while stage.events is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert stage.events is not None
+    latency = mixer.output_latency()
+    first, second = stage.events
+    assert first[0] == pytest.approx(0.5 + latency)
+    assert first[2] == "oh"
+    assert second[0] == pytest.approx(0.5 + latency + 0.25)
+    assert second[1] == pytest.approx(0.25)
+    assert second[2] == "mm"
+    assert mixer.queued_seconds("Ada") == pytest.approx(1.0)
+    assert stage.snapshot()["heads"][0]["viseme"] == "rest"
+
+    while not task.done():
+        mixer.mix_block(16384)
+        await asyncio.sleep(0)
+    await task
+    stage.close()
+
+
+def test_stage_streams_large_vrms_without_enobufs(tmp_path) -> None:
+    import errno
+    import io
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    from voice_llm.faces import _write_http_body
+
+    # 1. Verify _write_http_body chunks writes and retries transient macOS ENOBUFS (Errno 55)
+    sink = io.BytesIO()
+    flaky_calls = 0
+
+    class _FlakyWriter:
+        def write(self, data: memoryview) -> int:
+            nonlocal flaky_calls
+            assert len(data) <= 65536
+            flaky_calls += 1
+            if flaky_calls in (2, 5):
+                raise OSError(errno.ENOBUFS, "No buffer space available")
+            return sink.write(data)
+
+        def flush(self) -> None:
+            sink.flush()
+
+    payload = bytes(range(256)) * 1024  # 256 KiB
+    _write_http_body(_FlakyWriter(), payload)
+    assert sink.getvalue() == payload
+    assert flaky_calls >= 6
+
+    # 2. Verify concurrent multi-megabyte HTTP VRM fetches succeed end-to-end
+    big_vrm = b"glTF" + (b"\x01\x02\x03\x04" * (4 * 1024 * 1024))  # ~16 MiB
+    (tmp_path / "big.vrm").write_bytes(big_vrm)
+    stage = FaceStage(
+        ["Ada", "Bea", "Cal"],
+        models=["big.vrm", "big.vrm", "big.vrm"],
+        root=tmp_path,
+        vrm_dir=tmp_path / "cache",
+    )
+    base_url = stage.start(open_browser=False)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            fetches = [
+                pool.submit(lambda idx=i: urllib.request.urlopen(f"{base_url}models/{idx}.vrm").read())
+                for i in range(3)
+            ]
+            for fut in fetches:
+                assert fut.result() == big_vrm
+    finally:
+        stage.close()
+
+
+def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
+    import math
+    import re
+    import subprocess
+    from pathlib import Path
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if not jsc.is_file():
+        pytest.skip("macOS JavaScriptCore CLI not available")
+
+    html = (Path(__file__).resolve().parents[1] / "voice_llm" / "stage.html").read_text()
+    module_match = re.search(r'<script type="module">(.*)</script>', html, re.S)
+    assert module_match is not None
+    module_body = re.sub(r"^\s*import\s+.*?;\s*$", "", module_match.group(1), flags=re.M)
+
+    # Extract the real AR functions from stage.html so regressions in stage.html fail this test.
+    extracted: list[str] = []
+    for fn_name in (
+        "round3",
+        "landmarkToCamera",
+        "toLocalArray",
+        "faceDepthFrom",
+        "computeHeadBasis",
+    ):
+        fn_match = re.search(
+            rf"(function\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n    \}})",
+            module_body,
+            re.S,
+        )
+        assert fn_match is not None, f"missing {fn_name} in stage.html"
+        extracted.append(fn_match.group(1))
+
+    harness = """
+    // 1. Verify full stage.html module script parses cleanly.
+    new Function(__MODULE_BODY__);
+
+    // 2. Minimal Three.js math equivalents matching THREE r180.
+    const THREE = {
+      MathUtils: { degToRad: (d) => d * Math.PI / 180 },
+      Vector3: class Vector3 {
+        constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+        set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+        copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+        clone() { return new Vector3(this.x, this.y, this.z); }
+        add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
+        sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; return this; }
+        negate() { this.x = -this.x; this.y = -this.y; this.z = -this.z; return this; }
+        multiplyScalar(s) { this.x *= s; this.y *= s; this.z *= s; return this; }
+        divideScalar(s) { return this.multiplyScalar(1 / s); }
+        addScaledVector(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+        dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
+        lengthSq() { return this.dot(this); }
+        length() { return Math.sqrt(this.lengthSq()); }
+        distanceTo(v) { return this.clone().sub(v).length(); }
+        normalize() { const l = this.length(); return l > 0 ? this.divideScalar(l) : this; }
+        crossVectors(a, b) {
+          this.x = a.y * b.z - a.z * b.y;
+          this.y = a.z * b.x - a.x * b.z;
+          this.z = a.x * b.y - a.y * b.x;
+          return this;
+        }
+        applyQuaternion(q) {
+          const vx = this.x, vy = this.y, vz = this.z;
+          const qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+          const tx = 2 * (qy * vz - qz * vy);
+          const ty = 2 * (qz * vx - qx * vz);
+          const tz = 2 * (qx * vy - qy * vx);
+          this.x = vx + qw * tx + qy * tz - qz * ty;
+          this.y = vy + qw * ty + qz * tx - qx * tz;
+          this.z = vz + qw * tz + qx * ty - qy * tx;
+          return this;
+        }
+      },
+      Matrix4: class Matrix4 {
+        constructor() { this.elements = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+        makeBasis(xAxis, yAxis, zAxis) {
+          this.elements = [
+            xAxis.x, xAxis.y, xAxis.z, 0,
+            yAxis.x, yAxis.y, yAxis.z, 0,
+            zAxis.x, zAxis.y, zAxis.z, 0,
+            0, 0, 0, 1
+          ];
+          return this;
+        }
+      },
+      Quaternion: class Quaternion {
+        constructor(x = 0, y = 0, z = 0, w = 1) { this.x = x; this.y = y; this.z = z; this.w = w; }
+        copy(q) { this.x = q.x; this.y = q.y; this.z = q.z; this.w = q.w; return this; }
+        invert() { this.x = -this.x; this.y = -this.y; this.z = -this.z; return this; }
+        normalize() {
+          const l = Math.hypot(this.x, this.y, this.z, this.w) || 1;
+          this.x /= l; this.y /= l; this.z /= l; this.w /= l;
+          return this;
+        }
+        setFromRotationMatrix(m) {
+          const te = m.elements;
+          const m11 = te[0], m12 = te[4], m13 = te[8];
+          const m21 = te[1], m22 = te[5], m23 = te[9];
+          const m31 = te[2], m32 = te[6], m33 = te[10];
+          const trace = m11 + m22 + m33;
+          if (trace > 0) {
+            const s = 0.5 / Math.sqrt(trace + 1.0);
+            this.w = 0.25 / s;
+            this.x = (m32 - m23) * s;
+            this.y = (m13 - m31) * s;
+            this.z = (m21 - m12) * s;
+          } else if (m11 > m22 && m11 > m33) {
+            const s = 2.0 * Math.sqrt(1.0 + m11 - m22 - m33);
+            this.w = (m32 - m23) / s;
+            this.x = 0.25 * s;
+            this.y = (m12 + m21) / s;
+            this.z = (m13 + m31) / s;
+          } else if (m22 > m33) {
+            const s = 2.0 * Math.sqrt(1.0 + m22 - m11 - m33);
+            this.w = (m13 - m31) / s;
+            this.x = (m12 + m21) / s;
+            this.y = 0.25 * s;
+            this.z = (m23 + m32) / s;
+          } else {
+            const s = 2.0 * Math.sqrt(1.0 + m33 - m11 - m22);
+            this.w = (m21 - m12) / s;
+            this.x = (m13 + m31) / s;
+            this.y = (m23 + m32) / s;
+            this.z = 0.25 * s;
+          }
+          return this;
+        }
+      }
+    };
+
+    const arCamera = { fov: 63, aspect: 4 / 3, near: 0.01, far: 100 };
+    const _nose = new THREE.Vector3();
+    const _crown = new THREE.Vector3();
+    const _leftEar = new THREE.Vector3();
+    const _rightEar = new THREE.Vector3();
+    const _eyeMid = new THREE.Vector3();
+    const _eyeTmp = new THREE.Vector3();
+    const _earSpan = new THREE.Vector3();
+    const _upSpan = new THREE.Vector3();
+    const _axisZ = new THREE.Vector3();
+    const _axisY = new THREE.Vector3();
+    const _axisX = new THREE.Vector3();
+    const _basis = new THREE.Matrix4();
+    const _targetQuat = new THREE.Quaternion();
+    const _inverseQuat = new THREE.Quaternion();
+    const _localPoint = new THREE.Vector3();
+
+    __EXTRACTED__
+
+    function runCase(yawDeg, rollDeg, tzCm) {
+      const ry = yawDeg * Math.PI / 180;
+      const rz = rollDeg * Math.PI / 180;
+      const cy = Math.cos(ry), sy = Math.sin(ry);
+      const cz = Math.cos(rz), sz = Math.sin(rz);
+      // R = Rz * Ry
+      const R = [
+        [cz * cy, -sz, cz * sy],
+        [sz * cy,  cz, sz * sy],
+        [-sy,      0,  cy     ],
+      ];
+      const tan = Math.tan(arCamera.fov * Math.PI / 360);
+      const vw = 2 * Math.abs(tzCm) * tan * arCamera.aspect;
+      const canon = {
+        10:  [ 0.000, 8.262,  4.482],
+        168: [ 0.000, 3.271,  5.236],
+        33:  [-4.446, 2.664,  3.173],
+        133: [-1.856, 2.585,  3.758],
+        263: [ 4.446, 2.664,  3.173],
+        362: [ 1.856, 2.585,  3.758],
+        127: [-7.743, 2.365, -2.005],
+        356: [ 7.743, 2.365, -2.005],
+      };
+      const lms = new Array(363).fill({ x: 0.5, y: 0.5, z: 0 });
+      Object.keys(canon).forEach((k) => {
+        const v = canon[k];
+        const px = R[0][0]*v[0] + R[0][1]*v[1] + R[0][2]*v[2];
+        const py = R[1][0]*v[0] + R[1][1]*v[1] + R[1][2]*v[2];
+        const pz = R[2][0]*v[0] + R[2][1]*v[1] + R[2][2]*v[2] + tzCm;
+        lms[Number(k)] = {
+          x: 0.5 + px / (2 * Math.abs(pz) * tan * arCamera.aspect),
+          y: 0.5 - py / (2 * Math.abs(pz) * tan),
+          z: (tzCm - pz) / vw,
+        };
+      });
+      const result = {
+        faceLandmarks: [lms],
+        facialTransformationMatrixes: [{
+          data: [
+            R[0][0], R[1][0], R[2][0], 0,
+            R[0][1], R[1][1], R[2][1], 0,
+            R[0][2], R[1][2], R[2][2], 0,
+            0, 0, tzCm, 1,
+          ]
+        }],
+      };
+      const faceZ = faceDepthFrom(result);
+      landmarkToCamera(lms[168], faceZ, _nose);
+      landmarkToCamera(lms[10], faceZ, _crown);
+      landmarkToCamera(lms[127], faceZ, _leftEar);
+      landmarkToCamera(lms[356], faceZ, _rightEar);
+      const width = _leftEar.distanceTo(_rightEar);
+      _eyeMid.set(0, 0, 0);
+      [33, 133, 263, 362].forEach((idx) => {
+        landmarkToCamera(lms[idx], faceZ, _eyeTmp);
+        _eyeMid.add(_eyeTmp);
+      });
+      _eyeMid.multiplyScalar(0.25);
+      _earSpan.copy(_rightEar).sub(_leftEar);
+      _upSpan.copy(_crown).sub(_nose);
+      computeHeadBasis(result, _earSpan, _upSpan);
+      const eyeLocal = toLocalArray(_eyeMid, _nose, _targetQuat, width);
+      const leftEarLocal = toLocalArray(_leftEar, _nose, _targetQuat, width);
+      const rightEarLocal = toLocalArray(_rightEar, _nose, _targetQuat, width);
+      return {
+        faceZ,
+        noseZ: _nose.z,
+        width,
+        quat: [_targetQuat.x, _targetQuat.y, _targetQuat.z, _targetQuat.w],
+        eyeLocal,
+        bridgeY: round3(eyeLocal[1] - 0.1) + 0.1,
+        leftEarLocal,
+        rightEarLocal,
+      };
+    }
+
+    print(JSON.stringify({
+      frontal: runCase(0, 0, -50),
+      rolled: runCase(0, 30, -50),
+      yawed: runCase(34, 0, -50),
+    }));
+    """
+    script = harness.replace("__MODULE_BODY__", json.dumps(module_body)).replace(
+        "__EXTRACTED__", "\n\n".join(extracted)
+    )
+    proc = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout.strip())
+
+    # Frontal at 50 cm: depth is in meters (-0.50 m, well inside [0.01, 100]), not -50!
+    frontal = out["frontal"]
+    assert frontal["faceZ"] == pytest.approx(-0.5)
+    assert -1.0 < frontal["noseZ"] < -0.1
+    assert frontal["width"] == pytest.approx(0.1549, abs=0.005)
+    assert math.hypot(*frontal["quat"]) == pytest.approx(1.0, abs=1e-6)
+    # Ears sit behind nose (-Z), so glasses temple arms go backward toward ears.
+    assert frontal["leftEarLocal"][2] < -0.35
+    assert frontal["rightEarLocal"][2] < -0.35
+    # Glasses ring Y matches actual human eye level (~-0.042), not forehead (+0.10).
+    assert frontal["bridgeY"] == pytest.approx(frontal["eyeLocal"][1], abs=1e-3)
+    assert -0.08 < frontal["bridgeY"] < 0.0
+
+    # Roll and yaw actually rotate userRig (previously qz was identically 0 and yaw ignored).
+    rolled = out["rolled"]
+    assert rolled["quat"][2] == pytest.approx(math.sin(math.radians(15)), abs=0.02)
+    yawed = out["yawed"]
+    assert yawed["quat"][1] == pytest.approx(math.sin(math.radians(17)), abs=0.02)
+
+

@@ -1,36 +1,86 @@
-"""Agents sing in turns or simultaneously using warm in-memory voices and stereo mixing."""
+"""Agents talk, rap, or sing in turns or simultaneously using warm in-memory voices."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+from typing import TYPE_CHECKING, Any
 
 from voice_llm.chat import _print, _root
 from voice_llm.chunker import Segment
 from voice_llm.config import ChatConfig, apply_overrides, load_config
-from voice_llm.markup import parse_sing
+from voice_llm.listen import (
+    MicListener,
+    UserEvent,
+    has_speech_words,
+    normalize_transcript,
+    pick_addressed_speaker,
+    warmup_listener,
+)
+from voice_llm.markup import parse_rap, parse_sing
 from voice_llm.provider import cheaper_inference, load_api_key
 from voice_llm.session import Session
 from voice_llm.sing import (
+    RAP_BEAT_SECONDS,
+    MouthPlan,
     Take,
+    VisemeSpan,
     VoiceMixer,
     note_hz,
     pitch_ratio,
     play_wav,
+    samples_to_wav,
+    SAMPLE_RATE,
+    synthesize_aligned,
     synthesize_take,
     target_seconds,
     warmup_voices,
+    wav_seconds,
 )
+
+if TYPE_CHECKING:
+    from voice_llm.faces import FaceStage
 
 Writer = Callable[[str], None]
 Synthesize = Callable[[Take, str], bytes]
 Play = Callable[[bytes], None]
+CueItem = Any
+
+
+@dataclass(frozen=True)
+class _FallbackCue:
+    viseme: str
+    emotion: str | None = None
+    pitch: float | None = None
+
+
+def _fallback_viseme_for(text: str) -> str:
+    word = "".join(ch for ch in text.lower() if ch.isalpha())
+    if not word:
+        return "rest"
+    if all(ch in "mbp" for ch in word):
+        return "mm"
+    for ch in word:
+        if ch in "aeiouy":
+            return {"a": "aa", "e": "ee", "i": "ih", "o": "oh", "u": "ou", "y": "ih"}[ch]
+    return "rest"
+
+
+def _make_cue(text: str, emotion: str | None, pitch: float | None) -> Any:
+    if "voice_llm.faces" in sys.modules:
+        try:
+            from voice_llm.faces import FaceCue, viseme_for
+
+            return FaceCue(viseme_for(text), emotion, pitch)
+        except Exception:
+            pass
+    return _FallbackCue(_fallback_viseme_for(text), emotion, pitch)
 
 
 @dataclass
@@ -47,13 +97,14 @@ class Utterance:
     work: asyncio.Queue = field(default_factory=asyncio.Queue)
     clips: asyncio.Queue = field(default_factory=asyncio.Queue)
     played: asyncio.Event = field(default_factory=asyncio.Event)
+    cues: asyncio.Queue = field(default_factory=asyncio.Queue)
 
 
 def identity_prompt(base: str, name: str, names: list[str]) -> str:
-    """Shared singing prompt plus this agent's name."""
+    """Shared prompt plus this agent's name."""
     others = [item for item in names if item != name]
     who = f"The other speakers are {', '.join(others)}. " if others else ""
-    line = f"You are {name}. {who}Sing only your own next line."
+    line = f"You are {name}. {who}Reply with only your own next line."
     return base.rstrip() + "\n\n" + line
 
 
@@ -74,45 +125,167 @@ def turn_messages(
 
 
 def markup_from_segments(segments: list[Segment]) -> str:
-    """Rebuild one sung reply from the segments that were spoken."""
+    """Rebuild one spoken, rapped, or sung reply from emitted segments."""
     parts: list[str] = []
     emotion = next((segment.emotion for segment in segments if segment.emotion), None)
     if emotion:
         parts.append(f"[emotion={emotion}] ")
-    singing = False
+    active: str | None = None
+
+    def close_active() -> None:
+        nonlocal active
+        if active == "sing":
+            parts.append("[/sing]")
+        elif active == "rap":
+            parts.append("[/rap]")
+        active = None
+
     for segment in segments:
+        body = segment.text.strip()
+        if not body:
+            continue
         if segment.kind == "sing":
-            if not singing:
+            if active != "sing":
+                close_active()
+                if parts and not parts[-1].endswith(" "):
+                    parts.append(" ")
                 parts.append("[sing]")
-                singing = True
+                active = "sing"
             else:
                 parts.append(" ")
-            parts.append(segment.text.strip())
+            parts.append(body)
             continue
-        if singing:
-            parts.append("[/sing]")
-            singing = False
+        if segment.kind == "rap":
+            if active != "rap":
+                close_active()
+                if parts and not parts[-1].endswith(" "):
+                    parts.append(" ")
+                parts.append("[rap]")
+                active = "rap"
+            else:
+                parts.append(" / ")
+            parts.append(body)
+            continue
+        close_active()
         if parts and not parts[-1].endswith(" "):
             parts.append(" ")
-        parts.append(segment.text.strip())
-    if singing:
-        parts.append("[/sing]")
+        parts.append(body)
+
+    close_active()
     return "".join(parts).strip()
 
 
+def _cues_for_take(segment: Segment, take: Take) -> CueItem:
+    words = [word for word in take.text.split() if any(ch.isalpha() for ch in word)]
+    if len(words) <= 1:
+        return _make_cue(take.text, segment.emotion, take.pitch)
+    return [_make_cue(word, segment.emotion, take.pitch) for word in words]
+
+
+def spelling_spans(text: str, duration: float) -> list[VisemeSpan]:
+    """Equal word slices used when phoneme alignments are missing."""
+    try:
+        from voice_llm.faces import viseme_for
+    except Exception:
+        viseme_for = _fallback_viseme_for
+
+    words = [word for word in text.split() if any(char.isalpha() for char in word)]
+    if duration <= 0 or not words:
+        return []
+    step = duration / len(words)
+    return [VisemeSpan(viseme_for(word), index * step, step) for index, word in enumerate(words)]
+
+
+def queue_take(utterance: Utterance, segment: Segment, take: Take) -> None:
+    """Queue one take. Mouth spans are attached after synthesis."""
+    utterance.work.put_nowait((take, segment.emotion))
+
+
+def finish_utterance(utterance: Utterance) -> None:
+    utterance.work.put_nowait(None)
+
+
+async def next_clip(utterance: Utterance) -> tuple[bytes | None, CueItem | None]:
+    """Next wav and the cue(s) generated with it. A finished utterance returns ``(None, None)``."""
+    clip = await utterance.clips.get()
+    if clip is None:
+        return None, None
+    try:
+        cue = utterance.cues.get_nowait()
+    except asyncio.QueueEmpty:
+        return clip, None
+    if cue is None:
+        return clip, None
+    return clip, cue
+
+
+def present_cue(
+    stage: FaceStage | None,
+    mixer: VoiceMixer | None,
+    speaker: str,
+    cue: CueItem | None,
+    wav: bytes,
+) -> None:
+    """Schedule ``cue`` for the moment ``speaker`` reaches ``wav``."""
+    if stage is None or cue is None:
+        return
+    from voice_llm.faces import FaceCue
+
+    delay = 0.0 if mixer is None else mixer.queued_seconds(speaker) + mixer.output_latency()
+    duration = wav_seconds(wav)
+    if isinstance(cue, FaceCue):
+        stage.show(speaker, cue, delay=delay, duration=duration)
+        return
+    if isinstance(cue, MouthPlan):
+        events = [
+            (
+                FaceCue(span.viseme, cue.emotion, cue.pitch),
+                delay + span.start,
+                span.duration,
+                span.weight,
+            )
+            for span in cue.spans
+        ]
+        schedule = getattr(stage, "schedule", None)
+        if schedule is not None:
+            schedule(speaker, events)
+        else:
+            for item in events:
+                stage.show(speaker, item[0], delay=item[1], duration=item[2])
+        return
+    if isinstance(cue, list):
+        if not cue:
+            return
+        step = duration / len(cue)
+        for index, item in enumerate(cue):
+            stage.show(speaker, item, delay=delay + index * step, duration=step)
+
+
 def takes_for(segment: Segment) -> list[Take]:
-    """Syllables to synthesize for one segment."""
+    """Takes to synthesize for one speech, rap, or sing segment."""
     if segment.kind == "sing":
         notes = parse_sing(segment.text)
         if notes:
             return [
-                Take(syllable, pitch_ratio(note_hz(note)), target_seconds(beats))
+                Take(syllable, pitch_ratio(note_hz(note)), target_seconds(beats), style="sing")
                 for syllable, note, beats in notes
+            ]
+    if segment.kind == "rap":
+        bars = parse_rap(segment.text)
+        if bars:
+            return [
+                Take(
+                    bar,
+                    None,
+                    beats * RAP_BEAT_SECONDS if beats is not None else None,
+                    style="rap",
+                )
+                for bar, beats in bars
             ]
     text = segment.text.strip()
     if not text:
         return []
-    return [Take(text, None, None)]
+    return [Take(text, None, None, style="speech")]
 
 
 def build_agents(config: ChatConfig, root: Path | None = None) -> list[Agent]:
@@ -148,6 +321,98 @@ def _open_default_mixer(agents: list[Agent]) -> VoiceMixer | None:
         return None
 
 
+def _rotate_agents(
+    agents: list[Agent],
+    *,
+    addressed: str | None = None,
+    after_speaker: str | None = None,
+) -> list[Agent]:
+    """Order ``agents`` so ``addressed`` (or the singer after ``after_speaker``) goes first."""
+    if not agents:
+        return []
+    if addressed is not None:
+        for index, agent in enumerate(agents):
+            if agent.name.lower() == addressed.lower():
+                return agents[index:] + agents[:index]
+    if after_speaker is not None:
+        for index, agent in enumerate(agents):
+            if agent.name == after_speaker:
+                nxt = (index + 1) % len(agents)
+                return agents[nxt:] + agents[:nxt]
+    return list(agents)
+
+
+def _last_agent_speaker(chunks: list[tuple[str, str]], agents: list[Agent]) -> str | None:
+    known = {agent.name for agent in agents}
+    for speaker, _text in reversed(chunks):
+        if speaker in known:
+            return speaker
+    return None
+
+
+def _stage_reset_heads(stage: FaceStage | None) -> None:
+    if stage is None:
+        return
+    reset = getattr(stage, "reset_heads", None)
+    if callable(reset):
+        reset()
+
+
+def _stage_set_listening(
+    stage: FaceStage | None,
+    active: bool,
+    *,
+    user_text: str | None = None,
+) -> None:
+    if stage is None:
+        return
+    setter = getattr(stage, "set_listening", None)
+    if callable(setter):
+        setter(active, user_text=user_text)
+
+
+def _mute_vocalization(
+    mixer: VoiceMixer | None,
+    stage: FaceStage | None,
+    unmuted: asyncio.Event,
+) -> None:
+    """Silence audio playback and mouth motion without cancelling agent sessions."""
+    unmuted.clear()
+    if mixer is not None:
+        mixer.clear()
+    _stage_reset_heads(stage)
+    _stage_set_listening(stage, True)
+
+
+def _silence_chorus(
+    agents: list[Agent],
+    mixer: VoiceMixer | None,
+    stage: FaceStage | None,
+) -> None:
+    for agent in agents:
+        agent.session.cancel()
+    if mixer is not None:
+        mixer.clear()
+    _stage_reset_heads(stage)
+
+
+async def _collect_utterance(user_events: asyncio.Queue[UserEvent]) -> UserEvent:
+    """Wait for the user's finished utterance (or EOF) after barge-in."""
+    while True:
+        event = await user_events.get()
+        if event.kind == "barge_in":
+            continue
+        return event
+
+
+def _transcript_words(text: str, names: list[str]) -> str:
+    """Return cleaned speech, or empty when the transcript has no words."""
+    cleaned = normalize_transcript(text, names)
+    if not has_speech_words(cleaned):
+        return ""
+    return cleaned
+
+
 async def run_chorus(
     agents: list[Agent],
     chunks: list[tuple[str, str]],
@@ -159,11 +424,16 @@ async def run_chorus(
     write: Writer = _print,
     max_turns: int = 10,
     max_utterances: int | None = None,
+    stage: FaceStage | None = None,
+    user_events: asyncio.Queue[UserEvent] | None = None,
 ) -> None:
     """Run the chorus in round-robin turns or all voices simultaneously.
 
-    When ``play`` is omitted, a persistent stereo ``VoiceMixer`` streams all
-    voices gaplessly in real time without spawning external player processes.
+    When ``user_events`` is provided, the first captured microphone word
+    silences vocalization without cancelling agent sessions; once the full
+    utterance finishes, ``("You", text)`` is added to ``chunks`` and the
+    chorus resumes vocalizing from there (routing to any singer addressed by
+    name). Wordless microphone activity leaves the singers running.
     """
     if not agents:
         raise ValueError("chorus needs at least one agent")
@@ -171,29 +441,44 @@ async def run_chorus(
     owned_mixer = _open_default_mixer(agents) if (play is None and mixer is None) else None
     active_mixer = mixer or owned_mixer
     fallback_play = play or play_wav
+    spoken = [0]
+    unmuted = asyncio.Event()
+    unmuted.set()
 
-    with owned_mixer if owned_mixer is not None else nullcontext():
+    async def run_pass(order: list[Agent]) -> None:
+        remaining = None if max_utterances is None else max(0, max_utterances - spoken[0])
+        if remaining == 0:
+            return
         if simultaneous:
             await _run_simultaneous(
-                agents,
+                order,
                 chunks,
                 synthesize=synthesize,
                 mixer=active_mixer,
                 play=fallback_play,
                 write=write,
                 max_turns=max_turns,
-                max_utterances=max_utterances,
+                max_utterances=remaining,
+                stage=stage,
+                spoken_counter=spoken,
+                unmuted=unmuted,
             )
             return
 
         play_queue: asyncio.Queue[Utterance | None] = asyncio.Queue()
         player = asyncio.create_task(
-            _play_turns(play_queue, fallback_play, mixer=active_mixer)
+            _play_turns(
+                play_queue,
+                fallback_play,
+                mixer=active_mixer,
+                stage=stage,
+                unmuted=unmuted,
+            )
         )
         background: list[asyncio.Task] = []
         try:
             await _speak_rounds(
-                agents,
+                order,
                 chunks,
                 play_queue=play_queue,
                 player=player,
@@ -201,16 +486,108 @@ async def run_chorus(
                 synthesize=synthesize,
                 write=write,
                 max_turns=max_turns,
-                max_utterances=max_utterances,
+                max_utterances=remaining,
+                spoken_counter=spoken,
+                unmuted=unmuted,
             )
             await play_queue.put(None)
             await asyncio.gather(player, *background)
         except asyncio.CancelledError:
             _cancel(player, background)
+            await asyncio.gather(player, *background, return_exceptions=True)
             raise
         except Exception:
             _cancel(player, background)
+            await asyncio.gather(player, *background, return_exceptions=True)
             raise
+
+    with owned_mixer if owned_mixer is not None else nullcontext():
+        if user_events is None:
+            await run_pass(list(agents))
+            return
+
+        current_order = list(agents)
+        names = [agent.name for agent in agents]
+        chorus_task: asyncio.Task[None] | None = None
+        while max_utterances is None or spoken[0] < max_utterances:
+            if chorus_task is None:
+                chorus_task = asyncio.create_task(run_pass(current_order))
+            event_task = asyncio.create_task(user_events.get())
+            keep_chorus = False
+            try:
+                done, _pending = await asyncio.wait(
+                    {chorus_task, event_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if chorus_task in done and event_task not in done:
+                    event_task.cancel()
+                    await asyncio.gather(event_task, return_exceptions=True)
+                    _stage_set_listening(stage, False)
+                    chorus_task.result()
+                    return
+
+                event = event_task.result()
+                words = _transcript_words(event.text, names)
+
+                if event.kind == "barge_in" and event.source != "stdin":
+                    if words and unmuted.is_set():
+                        _mute_vocalization(active_mixer, stage, unmuted)
+                    keep_chorus = True
+                    continue
+
+                if event.kind != "eof" and event.kind != "barge_in" and event.source != "stdin" and not words:
+                    if not unmuted.is_set():
+                        _stage_set_listening(stage, False)
+                        unmuted.set()
+                    keep_chorus = True
+                    continue
+
+                last_before = _last_agent_speaker(chunks, agents)
+                chorus_task.cancel()
+                _silence_chorus(agents, active_mixer, stage)
+                await asyncio.gather(chorus_task, return_exceptions=True)
+                chorus_task = None
+                unmuted.set()
+                last_speaker = _last_agent_speaker(chunks, agents) or last_before
+
+                if event.kind == "eof":
+                    _stage_set_listening(stage, False)
+                    return
+
+                if event.kind == "barge_in":
+                    _stage_set_listening(stage, True)
+                    write("\nyou> ")
+                    if event.ready is not None:
+                        event.ready.set()
+                    event = await _collect_utterance(user_events)
+                    _stage_set_listening(stage, False)
+                    if event.kind == "eof":
+                        return
+                    words = _transcript_words(event.text, names)
+
+                if words:
+                    _stage_set_listening(stage, False, user_text=words)
+                    if not event.echoed:
+                        write(f"\nyou> {words}\n")
+                    chunks.append(("You", words))
+                    addressed = pick_addressed_speaker(words, names)
+                    current_order = _rotate_agents(
+                        agents,
+                        addressed=addressed,
+                        after_speaker=last_speaker,
+                    )
+                else:
+                    _stage_set_listening(stage, False)
+                    current_order = _rotate_agents(agents, after_speaker=last_speaker)
+            finally:
+                if not event_task.done():
+                    event_task.cancel()
+                if (
+                    not keep_chorus
+                    and chorus_task is not None
+                    and not chorus_task.done()
+                ):
+                    chorus_task.cancel()
 
 
 async def _run_simultaneous(
@@ -223,10 +600,15 @@ async def _run_simultaneous(
     write: Writer,
     max_turns: int,
     max_utterances: int | None,
+    stage: FaceStage | None,
+    spoken_counter: list[int] | None = None,
+    unmuted: asyncio.Event | None = None,
 ) -> None:
-    """All agents compose, synthesize, and sing concurrently in each round."""
+    """All agents compose, synthesize, and perform concurrently in each round."""
     spoken = 0
     while max_utterances is None or spoken < max_utterances:
+        while unmuted is not None and not unmuted.is_set():
+            await unmuted.wait()
         limit = len(agents) if max_utterances is None else min(len(agents), max_utterances - spoken)
         batch = agents[:limit]
         snapshot = list(chunks)
@@ -240,6 +622,8 @@ async def _run_simultaneous(
                     play=play,
                     write=write,
                     max_turns=max_turns,
+                    stage=stage,
+                    unmuted=unmuted,
                 )
                 for agent in batch
             )
@@ -248,6 +632,8 @@ async def _run_simultaneous(
             if text:
                 chunks.append((name, text))
         spoken += len(batch)
+        if spoken_counter is not None:
+            spoken_counter[0] += len(batch)
 
 
 async def _sing_simultaneous_voice(
@@ -259,10 +645,14 @@ async def _sing_simultaneous_voice(
     play: Play,
     write: Writer,
     max_turns: int,
+    stage: FaceStage | None,
+    unmuted: asyncio.Event | None = None,
 ) -> tuple[str, str]:
     utterance = Utterance(agent.name)
     synth_task = asyncio.create_task(_synthesize(agent.voice, utterance, synthesize))
-    play_task = asyncio.create_task(_play_utterance(utterance, play, mixer=mixer))
+    play_task = asyncio.create_task(
+        _play_utterance(utterance, play, mixer=mixer, stage=stage, unmuted=unmuted)
+    )
     segments: list[Segment] = []
     printed: list[str] = []
     try:
@@ -272,9 +662,20 @@ async def _sing_simultaneous_voice(
             segments.append(segment)
             printed.append(segment.text)
             for take in takes_for(segment):
-                await utterance.work.put(take)
+                queue_take(utterance, segment, take)
+    except asyncio.CancelledError:
+        synth_task.cancel()
+        play_task.cancel()
+        finish_utterance(utterance)
+        await asyncio.gather(synth_task, play_task, return_exceptions=True)
+        if segments:
+            partial = markup_from_segments(segments)
+            if partial:
+                chunks_line = " ".join(printed)
+                write(f"\n{agent.name}> {chunks_line} ...\n")
+        raise
     finally:
-        await utterance.work.put(None)
+        finish_utterance(utterance)
 
     if printed:
         write(f"\n{agent.name}> {' '.join(printed)}\n")
@@ -293,6 +694,8 @@ async def _speak_rounds(
     write: Writer,
     max_turns: int,
     max_utterances: int | None,
+    spoken_counter: list[int] | None = None,
+    unmuted: asyncio.Event | None = None,
 ) -> None:
     inflight: list[Utterance] = []
     spoken = 0
@@ -302,12 +705,16 @@ async def _speak_rounds(
                 return
             _raise_if_done(player, background)
             await _wait_for_slot(inflight)
+            while unmuted is not None and not unmuted.is_set():
+                await unmuted.wait()
             utterance = Utterance(agent.name)
             inflight.append(utterance)
             background.append(asyncio.create_task(_synthesize(agent.voice, utterance, synthesize)))
             await play_queue.put(utterance)
             await _generate_text(agent, chunks, utterance, write, max_turns)
             spoken += 1
+            if spoken_counter is not None:
+                spoken_counter[0] += 1
 
 
 async def _generate_text(
@@ -326,24 +733,45 @@ async def _generate_text(
             segments.append(segment)
             write(segment.text + " ")
             for take in takes_for(segment):
-                await utterance.work.put(take)
+                queue_take(utterance, segment, take)
         write("\n")
         text = markup_from_segments(segments)
         if text:
             chunks.append((agent.name, text))
+    except asyncio.CancelledError:
+        if segments:
+            write("...\n")
+            partial = markup_from_segments(segments)
+            if partial:
+                chunks.append((agent.name, partial))
+        else:
+            write("\n")
+        raise
     finally:
-        await utterance.work.put(None)
+        finish_utterance(utterance)
+
+
+def _render_cue(synthesize: Synthesize, take: Take, voice: str) -> tuple[bytes, list[VisemeSpan]]:
+    if synthesize is synthesize_take:
+        samples, spans = synthesize_aligned(take, voice)
+        return samples_to_wav(samples, SAMPLE_RATE), spans
+    return synthesize(take, voice), []
 
 
 async def _synthesize(voice: str, utterance: Utterance, synthesize: Synthesize) -> None:
     try:
         while True:
-            take = await utterance.work.get()
-            if take is None:
+            item = await utterance.work.get()
+            if item is None:
                 return
-            wav = await asyncio.to_thread(synthesize, take, voice)
+            take, emotion = item
+            wav, spans = await asyncio.to_thread(_render_cue, synthesize, take, voice)
+            if not spans:
+                spans = spelling_spans(take.text, wav_seconds(wav))
+            utterance.cues.put_nowait(MouthPlan(emotion, take.pitch, tuple(spans)))
             await utterance.clips.put(wav)
     finally:
+        utterance.cues.put_nowait(None)
         await utterance.clips.put(None)
 
 
@@ -352,24 +780,40 @@ async def _play_utterance(
     play: Play,
     *,
     mixer: VoiceMixer | None,
+    stage: FaceStage | None = None,
+    unmuted: asyncio.Event | None = None,
 ) -> None:
     try:
         if mixer is not None:
             events: list[Event] = []
             while True:
-                clip = await utterance.clips.get()
+                clip, cue = await next_clip(utterance)
                 if clip is None:
                     break
+                while unmuted is not None and not unmuted.is_set():
+                    await unmuted.wait()
+                present_cue(stage, mixer, utterance.speaker, cue, clip)
                 events.append(mixer.enqueue_wav(utterance.speaker, clip))
             if events:
-                await asyncio.to_thread(events[-1].wait)
+                sync_dev = getattr(mixer, "sync_output_device", None)
+                while not events[-1].is_set():
+                    if callable(sync_dev):
+                        sync_dev()
+                    await asyncio.to_thread(events[-1].wait, 0.25)
+            while unmuted is not None and not unmuted.is_set():
+                await unmuted.wait()
             return
 
         while True:
-            clip = await utterance.clips.get()
+            clip, cue = await next_clip(utterance)
             if clip is None:
                 break
+            while unmuted is not None and not unmuted.is_set():
+                await unmuted.wait()
+            present_cue(stage, None, utterance.speaker, cue, clip)
             await asyncio.to_thread(play, clip)
+        while unmuted is not None and not unmuted.is_set():
+            await unmuted.wait()
     finally:
         utterance.played.set()
 
@@ -379,12 +823,14 @@ async def _play_turns(
     play: Play,
     *,
     mixer: VoiceMixer | None = None,
+    stage: FaceStage | None = None,
+    unmuted: asyncio.Event | None = None,
 ) -> None:
     while True:
         utterance = await queue.get()
         if utterance is None:
             return
-        await _play_utterance(utterance, play, mixer=mixer)
+        await _play_utterance(utterance, play, mixer=mixer, stage=stage, unmuted=unmuted)
 
 
 async def _wait_for_slot(inflight: list[Utterance]) -> None:
@@ -415,6 +861,117 @@ def _cancel(player: asyncio.Task, background: list[asyncio.Task]) -> None:
         task.cancel()
 
 
+def _make_stdin_reader() -> Callable[[], Awaitable[str]]:
+    """Read ``sys.stdin`` on a daemon thread so Ctrl-C never hangs process shutdown."""
+    loop = asyncio.get_running_loop()
+    lines: asyncio.Queue[str] = asyncio.Queue()
+
+    def _pump() -> None:
+        while True:
+            try:
+                raw = sys.stdin.readline()
+            except Exception:
+                raw = ""
+            try:
+                loop.call_soon_threadsafe(lines.put_nowait, raw)
+            except RuntimeError:
+                return
+            if raw == "":
+                return
+
+    Thread(target=_pump, name="chorus-stdin", daemon=True).start()
+    return lines.get
+
+
+async def _stdin_user_events(
+    events: asyncio.Queue[UserEvent],
+    read_line: Callable[[], Awaitable[str]] | None = None,
+) -> None:
+    """Read stdin interjections. Bare Enter hushes Chorus and opens a ``you>`` prompt."""
+    reader = read_line or _make_stdin_reader()
+    while True:
+        raw = await reader()
+        if raw == "":
+            return
+        line = raw.strip()
+        if line.lower() in {"exit", "quit"}:
+            await events.put(UserEvent("eof", source="stdin"))
+            return
+        if line == "":
+            ready = asyncio.Event()
+            await events.put(UserEvent("barge_in", source="stdin", ready=ready))
+            await ready.wait()
+            prompt_raw = await reader()
+            if prompt_raw == "" or prompt_raw.strip().lower() in {"exit", "quit"}:
+                await events.put(UserEvent("eof", source="stdin"))
+                return
+            await events.put(
+                UserEvent("utterance", text=prompt_raw.strip(), source="stdin", echoed=True)
+            )
+            continue
+        await events.put(UserEvent("utterance", text=line, source="stdin", echoed=False))
+
+
+def _open_mic_listener(
+    config: ChatConfig,
+    events: asyncio.Queue[UserEvent],
+    mixer: VoiceMixer,
+) -> MicListener | None:
+    if not config.listen_enabled:
+        return None
+    listener = MicListener(
+        events,
+        asyncio.get_running_loop(),
+        names=config.chorus_names,
+        model=config.stt_model,
+        quantization=config.stt_quantization,
+        vad_threshold=config.vad_threshold,
+        silence_ms=config.silence_ms,
+        device=config.listen_device,
+        playback_active=mixer.is_playing,
+        mixer=mixer,
+        voice_processing=config.voice_processing,
+    )
+    try:
+        listener.start()
+        return listener
+    except Exception as exc:
+        _print(f"mic unavailable ({exc}); continuing with keyboard input.\n")
+        return None
+
+
+async def _await_voice_or_text_opening(
+    events: asyncio.Queue[UserEvent],
+    stage: FaceStage | None,
+    names: list[str],
+) -> tuple[str, str] | None:
+    _print("speak or type topic> ")
+    heard_voice = False
+    while True:
+        event = await events.get()
+        if event.kind == "eof":
+            return None
+        if event.kind == "barge_in":
+            if event.source == "stdin":
+                _print("topic> ")
+                if event.ready is not None:
+                    event.ready.set()
+                continue
+            if not heard_voice:
+                heard_voice = True
+                _stage_set_listening(stage, True)
+                _print("\n[listening…]\n")
+            continue
+        text = normalize_transcript(event.text, names)
+        _stage_set_listening(stage, False, user_text=text or None)
+        if not text:
+            heard_voice = False
+            continue
+        if heard_voice:
+            _print(f"you> {text}\n")
+        return ("You", text)
+
+
 async def run_from_config(
     config: ChatConfig,
     *,
@@ -427,41 +984,115 @@ async def run_from_config(
     roster = ", ".join(f"{agent.name} ({agent.voice})" for agent in agents)
     _print(f"model {config.model}\n")
     _print(f"agents {roster}\n")
+    if config.listen_enabled:
+        guards = ["silero vad"]
+        if config.voice_processing and sys.platform == "darwin":
+            guards.append("coreaudio voice processing")
+        _print(
+            f"input microphone ({config.stt_model} {config.stt_quantization or 'fp32'} + {', '.join(guards)})\n"
+        )
+    else:
+        _print("input keyboard (Enter to interject)\n")
     _print("Warming up voices and connection.\n")
-    await asyncio.gather(
+    warmups = [
         asyncio.to_thread(warmup_voices, [agent.voice for agent in agents]),
         *(agent.session.warmup() for agent in agents),
-    )
-    opening = topic if topic is not None else await _read_topic()
-    if opening is None or not opening.strip():
-        return
-    mode_line = (
-        "They sing simultaneously. Press Ctrl-C to stop.\n"
-        if use_simultaneous
-        else "They sing in turn. Press Ctrl-C to stop.\n"
-    )
-    _print(mode_line)
-    with VoiceMixer([agent.name for agent in agents]) as mixer:
-        await run_chorus(
-            agents,
-            [("Topic", opening.strip())],
-            mixer=mixer,
-            simultaneous=use_simultaneous,
-            max_turns=config.max_turns,
-            max_utterances=max_utterances,
+    ]
+    if config.listen_enabled:
+        warmups.append(
+            asyncio.to_thread(warmup_listener, config.stt_model, config.stt_quantization)
         )
+    await asyncio.gather(*warmups)
+    stage = _open_stage(config)
+    try:
+        with VoiceMixer([agent.name for agent in agents]) as mixer:
+            if mixer.device_name:
+                _print(f"output {mixer.device_name} ({mixer.sample_rate} Hz)\n")
+            user_events: asyncio.Queue[UserEvent] = asyncio.Queue()
+            mic = _open_mic_listener(config, user_events, mixer)
+            stdin_reader = _make_stdin_reader()
+            stdin_task: asyncio.Task | None = None
+            try:
+                if topic is not None:
+                    if not topic.strip():
+                        return
+                    initial_chunk = ("Topic", topic.strip())
+                    stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
+                elif mic is not None:
+                    stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
+                    started = await _await_voice_or_text_opening(
+                        user_events, stage, config.chorus_names
+                    )
+                    if started is None:
+                        return
+                    initial_chunk = started
+                else:
+                    opening = await _read_topic(stdin_reader)
+                    if opening is None or not opening.strip():
+                        return
+                    initial_chunk = ("Topic", opening.strip())
+                    stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
+                mixer.sync_output_device()
+
+                hint = (
+                    "Speak or press Enter to interject, or Ctrl-C to stop.\n"
+                    if mic is not None
+                    else "Press Enter to interject, or Ctrl-C to stop.\n"
+                )
+                mode_line = (
+                    f"They perform simultaneously. {hint}"
+                    if use_simultaneous
+                    else f"They perform in turn. {hint}"
+                )
+                _print(mode_line)
+                await run_chorus(
+                    agents,
+                    [initial_chunk],
+                    mixer=mixer,
+                    simultaneous=use_simultaneous,
+                    max_turns=config.max_turns,
+                    max_utterances=max_utterances,
+                    stage=stage,
+                    user_events=user_events,
+                )
+            finally:
+                if stdin_task is not None:
+                    stdin_task.cancel()
+                if mic is not None:
+                    mic.close()
+    finally:
+        if stage is not None:
+            stage.close()
 
 
-async def _read_topic() -> str | None:
+def _open_stage(config: ChatConfig) -> FaceStage | None:
+    if not config.stage_enabled:
+        return None
+    from voice_llm.faces import FaceStage, group_props
+
+    stage = FaceStage(
+        config.chorus_names,
+        group_props(config.stage_props),
+        models=config.stage_models,
+        root=_root(),
+        camera=config.stage_camera,
+    )
+    url = stage.start()
+    _print(f"stage {url}\n")
+    return stage
+
+
+async def _read_topic(read_line: Callable[[], Awaitable[str]] | None = None) -> str | None:
     _print("topic> ")
-    raw = await asyncio.to_thread(sys.stdin.readline)
+    reader = read_line or _make_stdin_reader()
+    raw = await reader()
     if raw == "":
         return None
     return raw.strip()
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, int | None]:
-    parser = argparse.ArgumentParser(description="Agents sing in turns or simultaneously.")
+    parser = argparse.ArgumentParser(description="Agents talk, rap, or sing in turns or simultaneously.")
     parser.add_argument("--config", type=Path, help="Path to config.toml")
     parser.add_argument("--model", help="Model id, overriding config.toml")
     parser.add_argument(
@@ -469,14 +1100,53 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         help="System prompt: a name from [system_prompts] or a path to a text file",
     )
     parser.add_argument("--max-tokens", type=int, help="Maximum tokens in one reply")
-    parser.add_argument("--topic", help="Opening line. Read from stdin when omitted.")
-    parser.add_argument("--max-utterances", type=int, help="Stop after this many sung turns.")
+    parser.add_argument(
+        "--topic",
+        help="Opening line. Read from stdin (or mic with --voice-input) when omitted.",
+    )
+    parser.add_argument("--max-utterances", type=int, help="Stop after this many turns.")
     parser.add_argument(
         "--simultaneous",
         action="store_true",
         default=None,
-        help="Have all chorus voices sing simultaneously in stereo.",
+        help="Have all chorus voices perform simultaneously in stereo.",
     )
+    parser.add_argument(
+        "--no-faces",
+        "--no-stage",
+        dest="no_stage",
+        action="store_true",
+        help="Run without faces / browser stage.",
+    )
+    parser.add_argument(
+        "--camera",
+        action="store_true",
+        help="Open the webcam mirror on the stage.",
+    )
+    parser.add_argument(
+        "--no-camera",
+        action="store_true",
+        help="Keep the stage webcam mirror off.",
+    )
+    parser.add_argument(
+        "--voice-input",
+        "--mic",
+        "--listen",
+        dest="voice_input",
+        action="store_true",
+        default=None,
+        help="Enable microphone VAD + STT for your input (Chorus TTS audio output is always on).",
+    )
+    parser.add_argument(
+        "--no-voice-input",
+        "--no-mic",
+        "--no-listen",
+        dest="no_voice_input",
+        action="store_true",
+        help="Use keyboard input only; Chorus still speaks/sings out loud.",
+    )
+    parser.add_argument("--stt-model", help="ONNX ASR model id, overriding config.toml.")
+    parser.add_argument("--vad-threshold", type=float, help="Silero VAD speech threshold (0-1).")
     args = parser.parse_args(argv)
     config = load_config(args.config, _root())
     config = apply_overrides(
@@ -487,6 +1157,22 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
     )
     if args.simultaneous:
         config.chorus_simultaneous = True
+    if args.no_stage:
+        config.stage_enabled = False
+    if args.camera:
+        config.stage_camera = True
+    if args.no_camera:
+        config.stage_camera = False
+    if args.voice_input:
+        config.listen_enabled = True
+    if args.no_voice_input:
+        config.listen_enabled = False
+    if args.stt_model is not None:
+        config.stt_model = args.stt_model
+    if args.vad_threshold is not None:
+        if not (0.0 < args.vad_threshold < 1.0):
+            parser.error("--vad-threshold must be between 0 and 1")
+        config.vad_threshold = args.vad_threshold
     return config, args.topic, args.max_utterances
 
 

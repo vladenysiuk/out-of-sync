@@ -20,7 +20,8 @@ log = logging.getLogger("voice_llm")
 ContentFn = Callable[[Provider, list[dict], "Turn | None"], AsyncIterator[str]]
 
 FIRST_TOKEN_TIMEOUT = 3.0
-INTER_TOKEN_TIMEOUT = 2.0
+# Later gaps must survive a provider pause. A 2s cap was cancelling live replies.
+INTER_TOKEN_TIMEOUT = 20.0
 MAX_BACKOFF = 0.4
 
 
@@ -274,6 +275,12 @@ class Session:
                     turn.queue.put_nowait(segment)
             except asyncio.CancelledError:
                 pass
+            except (FirstTokenTimeout, StallTimeout):
+                # stream_reply already logged the timeout. Ending here keeps the
+                # text already queued and avoids an unretrieved task exception.
+                pass
+            except Exception:
+                log.warning("reply failed", exc_info=True)
             finally:
                 if not turn.sentinel_sent:
                     turn.queue.put_nowait(None)

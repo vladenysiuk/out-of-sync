@@ -41,7 +41,7 @@ def test_chorus_roster_defaults_and_rejects_a_mismatch(tmp_path: Path):
     missing.write_text('model = "m"\n')
     config = load_config(missing, tmp_path)
     assert config.chorus_names == ["Ada", "Bea", "Cal"]
-    assert config.chorus_voices == ["Samantha", "Daniel", "Moira"]
+    assert config.chorus_voices == ["Samantha", "Cori", "Moira"]
 
     roster = tmp_path / "roster.toml"
     roster.write_text(

@@ -1,0 +1,1278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chorus</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #14161c;
+      color: #e8e6e3;
+      font: 16px/1.4 system-ui, sans-serif;
+      overflow: hidden;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+    h1 {
+      font-size: 1.25rem;
+      font-weight: 500;
+      margin: 16px 20px 0;
+    }
+    #status {
+      margin: 4px 20px 8px;
+      min-height: 1.4em;
+      color: #b7b3ab;
+    }
+    #stage-slot {
+      flex: 1 1 auto;
+      min-height: 0;
+      margin: 0 16px 16px;
+    }
+    #stage {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #plates {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .plate {
+      position: absolute;
+      transform: translate(-50%, 0);
+      text-align: center;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+    }
+    .plate strong {
+      display: block;
+      font-weight: 500;
+      font-size: 18px;
+    }
+    .plate span {
+      display: block;
+      color: #b7b3ab;
+      font-size: 14px;
+    }
+    .plate {
+      pointer-events: auto;
+      cursor: pointer;
+    }
+    .plate.selected strong {
+      color: #7fd1ae;
+    }
+    #wardrobe {
+      position: static;
+      z-index: 2;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 0 20px 8px;
+      max-width: none;
+    }
+    #wardrobe button {
+      font: 13px/1.2 system-ui, sans-serif;
+      color: #e8e6e3;
+      background: #22252e;
+      border: 1px solid #3a3e4a;
+      border-radius: 999px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+    #wardrobe button[aria-pressed="true"] {
+      background: #3d5c45;
+      border-color: #7fd1ae;
+      color: #e8fff4;
+    }
+    #pip {
+      position: absolute;
+      right: 20px;
+      bottom: 20px;
+      z-index: 2;
+      width: 220px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #0e1014;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+    #pip.selected {
+      box-shadow: 0 0 0 2px #7fd1ae, 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    #pip .viewport {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      transform: scaleX(-1);
+    }
+    #pip video, #pip canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #pip .pip-name {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 8px;
+      text-align: center;
+      font-size: 14px;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+      pointer-events: none;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+      "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.4.5/lib/three-vrm.module.min.js",
+      "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>Chorus</h1>
+  <p id="status">Waiting for the singers.</p>
+  <div id="wardrobe"></div>
+  <div id="stage-slot">
+    <canvas id="stage" aria-label="Chorus faces"></canvas>
+  </div>
+  <div id="plates"></div>
+  <div id="pip" hidden>
+    <div class="viewport">
+      <video id="cam" playsinline autoplay muted></video>
+      <canvas id="ar" aria-hidden="true"></canvas>
+    </div>
+    <div class="pip-name">You</div>
+  </div>
+  <script type="module">
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
+
+    const EYE_LINE = 1.35;
+    const SPACING = 0.92;
+    const VISEMES = ["aa", "ih", "ou", "ee", "oh"];
+    const EMOTIONS = ["happy", "sad", "angry", "relaxed", "surprised"];
+    const HAT_NAMES = ["hat", "top_hat", "beanie", "wizard_hat", "beret"];
+    const EYEWEAR_NAMES = ["glasses", "sunglasses"];
+    const PALETTE = [0x2f3d5c, 0x8d4a3a, 0x3d5c45, 0x6a4a78, 0x8a6230];
+
+    const canvas = document.getElementById("stage");
+    const statusEl = document.getElementById("status");
+    const platesEl = document.getElementById("plates");
+    const gradient = toonGradient();
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    renderer.setClearColor(0x14161c, 1);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(32, 1, 0.05, 40);
+    camera.position.set(0, EYE_LINE + 0.06, 2.8);
+    const controls = new OrbitControls(camera, canvas);
+    controls.target.set(0, EYE_LINE, 0);
+    controls.enableDamping = true;
+    controls.screenSpacePanning = true;
+    const homeCamera = camera.position.clone();
+    const homeTarget = controls.target.clone();
+
+    scene.add(new THREE.AmbientLight(0xfff4ea, 0.72));
+    const key = new THREE.DirectionalLight(0xfff7ee, 2.1);
+    key.position.set(1.4, 3.2, 2.4);
+    scene.add(key);
+    const fill = new THREE.DirectionalLight(0xc9d7ff, 0.7);
+    fill.position.set(-2.2, 1.8, 1.4);
+    scene.add(fill);
+    const rim = new THREE.DirectionalLight(0xffd7a1, 0.85);
+    rim.position.set(0.2, 2.2, -2.6);
+    scene.add(rim);
+
+    const loader = new GLTFLoader();
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+
+    let state = { heads: [] };
+    let stateAt = performance.now();
+    let fitted = false;
+    let fitCount = -1;
+    let selectedTarget = "You";
+    const slots = [];
+
+    function toonGradient() {
+      const paint = document.createElement("canvas");
+      paint.width = 4;
+      paint.height = 1;
+      const ctx = paint.getContext("2d");
+      ctx.fillStyle = "#5a5a5a";
+      ctx.fillRect(0, 0, 1, 1);
+      ctx.fillStyle = "#b4b4b4";
+      ctx.fillRect(1, 0, 1, 1);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(2, 0, 2, 1);
+      const texture = new THREE.CanvasTexture(paint);
+      texture.magFilter = THREE.NearestFilter;
+      texture.minFilter = THREE.NearestFilter;
+      texture.colorSpace = THREE.SRGBColorSpace;
+      return texture;
+    }
+
+    function toonMaterial(color, extra) {
+      return new THREE.MeshToonMaterial(Object.assign({
+        color: color,
+        gradientMap: gradient,
+      }, extra || {}));
+    }
+
+    function addOutline(mesh, amount) {
+      const shell = mesh.clone();
+      shell.material = new THREE.MeshBasicMaterial({ color: 0x1c140f, side: THREE.BackSide });
+      shell.scale.multiplyScalar(amount || 1.045);
+      shell.castShadow = false;
+      shell.receiveShadow = false;
+      mesh.add(shell);
+    }
+
+    function clamp(value, lo, hi) {
+      return Math.max(lo, Math.min(hi, value));
+    }
+
+    function damp(current, target, rate, dt) {
+      return current + (target - current) * (1 - Math.exp(-rate * dt));
+    }
+
+    function setExpr(vrm, name, value) {
+      const manager = vrm && vrm.expressionManager;
+      if (!manager || !manager.getExpression(name)) return;
+      manager.setValue(name, value);
+    }
+
+    function bone(vrm, name, raw) {
+      if (!vrm || !vrm.humanoid) return null;
+      return raw
+        ? vrm.humanoid.getRawBoneNode(name)
+        : vrm.humanoid.getNormalizedBoneNode(name);
+    }
+
+    function describe(snapshot) {
+      const heads = snapshot.heads || [];
+      if (snapshot.listening) return "Listening to you…";
+      if (!heads.length) return "Waiting for the singers.";
+      const singers = heads.map(function (head) {
+        const mood = head.emotion ? ", " + head.emotion : "";
+        const action = head.singing
+          ? (head.pitch != null ? "singing " : "speaking ") + head.viseme
+          : head.viseme;
+        return head.name + " " + action + mood;
+      }).join(" · ");
+      return snapshot.user_text ? "You: “" + snapshot.user_text + "” · " + singers : singers;
+    }
+
+    function layout(count) {
+      const aspect = Math.max(0.6, camera.aspect || 1.6);
+      const halfWidth = (Math.max(count, 1) - 1) * SPACING / 2 + 0.58;
+      const vFov = THREE.MathUtils.degToRad(camera.fov);
+      const distance = (halfWidth / aspect) / Math.tan(vFov / 2);
+      const z = Math.max(1.05, distance * 1.05);
+      if (!fitted || fitCount !== count) {
+        camera.position.set(0, EYE_LINE - 0.04, z);
+        controls.target.set(0, EYE_LINE - 0.12, 0);
+        homeCamera.copy(camera.position);
+        homeTarget.copy(controls.target);
+        controls.update();
+        fitted = true;
+        fitCount = count;
+      }
+    }
+
+    function ensureSlots(count) {
+      while (slots.length < count) {
+        const group = new THREE.Group();
+        scene.add(group);
+        const halo = new THREE.Mesh(
+          new THREE.CircleGeometry(0.3, 40),
+          new THREE.MeshBasicMaterial({ color: 0xe2c56a, transparent: true, opacity: 0.0, depthWrite: false })
+        );
+        halo.position.set(0, EYE_LINE - 0.08, -0.28);
+        group.add(halo);
+        const fallback = makeFallback();
+        group.add(fallback);
+        const plate = document.createElement("div");
+        plate.className = "plate";
+        plate.innerHTML = "<strong></strong><span></span>";
+        plate.addEventListener("click", function () {
+          const index = slots.findIndex(function (item) { return item.plate === plate; });
+          const head = (state.heads || [])[index];
+          if (head) selectTarget(head.name);
+        });
+        platesEl.appendChild(plate);
+        slots.push({
+          group: group,
+          halo: halo,
+          fallback: fallback,
+          plate: plate,
+          vrm: null,
+          rig: null,
+          url: "",
+          generation: 0,
+          propsKey: "",
+          weights: {},
+          emotionWeights: {},
+          blink: Math.random() * 4,
+          nextBlink: 2 + Math.random() * 3,
+          blinking: false,
+          headX: 0,
+          headZ: 0,
+          neckX: 0,
+        });
+      }
+      slots.forEach(function (slot, index) {
+        slot.group.visible = index < count;
+        slot.plate.hidden = index >= count;
+        if (index < count) {
+          slot.group.position.x = (index - (count - 1) / 2) * SPACING;
+        }
+      });
+    }
+
+    function makeFallback() {
+      const root = new THREE.Group();
+      root.name = "fallback";
+      const body = new THREE.Mesh(
+        new THREE.CapsuleGeometry(0.16, 0.42, 6, 16),
+        toonMaterial(0xf0c7a6)
+      );
+      body.position.y = 0.95;
+      root.add(body);
+      addOutline(body, 1.03);
+      const headPivot = new THREE.Group();
+      headPivot.position.y = 1.32;
+      root.add(headPivot);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 24, 18), toonMaterial(0xf0c7a6));
+      head.scale.set(1, 1.08, 0.92);
+      headPivot.add(head);
+      addOutline(head, 1.04);
+      const hair = new THREE.Mesh(new THREE.SphereGeometry(0.14, 20, 14), toonMaterial(0xc4567a));
+      hair.scale.set(1.02, 0.72, 1.05);
+      hair.position.y = 0.08;
+      headPivot.add(hair);
+      root.userData.headPivot = headPivot;
+      return root;
+    }
+
+    function disposeObject(object) {
+      object.traverse(function (child) {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          const materials = Array.isArray(child.material) ? child.material : [child.material];
+          materials.forEach(function (material) {
+            if (material.map) material.map.dispose();
+            material.dispose();
+          });
+        }
+      });
+    }
+
+    function worldBox(object, namePart) {
+      const box = new THREE.Box3();
+      let found = false;
+      object.traverse(function (child) {
+        if (!child.isMesh || !child.name || child.name.indexOf(namePart) < 0) return;
+        const meshBox = new THREE.Box3().setFromObject(child);
+        if (!found) {
+          box.copy(meshBox);
+          found = true;
+        } else {
+          box.union(meshBox);
+        }
+      });
+      return found ? box : null;
+    }
+
+    function attachRig(slot, vrm) {
+      const headBone = bone(vrm, "head", true);
+      const leftEye = bone(vrm, "leftEye", true);
+      const rightEye = bone(vrm, "rightEye", true);
+      if (!headBone || !leftEye || !rightEye) return null;
+      vrm.scene.updateMatrixWorld(true);
+      const left = new THREE.Vector3();
+      const right = new THREE.Vector3();
+      leftEye.getWorldPosition(left);
+      rightEye.getWorldPosition(right);
+      const face = worldBox(vrm.scene, "Face");
+      const width = face ? Math.max(0.12, face.max.x - face.min.x) : left.distanceTo(right) * 2.4;
+      const nose = new THREE.Vector3().addVectors(left, right).multiplyScalar(0.5);
+      if (face) nose.z = face.max.z - width * 0.08;
+      const rig = new THREE.Group();
+      rig.name = "socketRig";
+      rig.position.copy(nose);
+      rig.quaternion.identity();
+      rig.scale.setScalar(width);
+      headBone.attach(rig);
+      rig.userData.faceWidth = width;
+      const crownY = 0.55;
+      const crownWorld = nose.y + crownY * width;
+      const hair = worldBox(vrm.scene, "Hair");
+      const scalp = face ? face.max.y : (hair ? hair.max.y : crownWorld);
+      rig.userData.hairLift = Math.max(0, (scalp + width * 0.16 - crownWorld) / width);
+      return rig;
+    }
+
+    function relaxArms(vrm) {
+      const pairs = [
+        ["leftUpperArm", 1.28],
+        ["rightUpperArm", -1.28],
+        ["leftLowerArm", 0.28],
+        ["rightLowerArm", -0.28],
+      ];
+      pairs.forEach(function (pair) {
+        const node = bone(vrm, pair[0], false);
+        if (node) node.rotation.z = pair[1];
+      });
+    }
+
+    function clearProps(rig) {
+      const doomed = rig.children.slice();
+      doomed.forEach(function (child) {
+        rig.remove(child);
+        disposeObject(child);
+      });
+    }
+
+    function hatMesh(kind, color) {
+      const hat = new THREE.Group();
+      if (kind === "beanie") {
+        const cap = new THREE.Mesh(new THREE.SphereGeometry(0.34, 24, 16), toonMaterial(color));
+        cap.scale.set(1.05, 0.72, 1.05);
+        cap.position.y = 0.12;
+        hat.add(cap);
+        addOutline(cap);
+        const rib = new THREE.Mesh(new THREE.CylinderGeometry(0.33, 0.35, 0.1, 24), toonMaterial(color));
+        rib.position.y = -0.02;
+        hat.add(rib);
+        const pom = new THREE.Mesh(new THREE.SphereGeometry(0.08, 12, 10), toonMaterial(0xf2efe8));
+        pom.position.y = 0.34;
+        hat.add(pom);
+        addOutline(pom, 1.08);
+      } else if (kind === "wizard_hat") {
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.62, 24), toonMaterial(color));
+        cone.position.y = 0.34;
+        hat.add(cone);
+        addOutline(cone);
+        const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.46, 0.035, 32), toonMaterial(color));
+        hat.add(brim);
+        addOutline(brim, 1.03);
+        const band = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.06, 20), toonMaterial(0xe2c56a));
+        band.position.y = 0.06;
+        hat.add(band);
+      } else if (kind === "beret") {
+        const disc = new THREE.Mesh(new THREE.SphereGeometry(0.36, 24, 12), toonMaterial(color));
+        disc.scale.set(1.15, 0.28, 1.15);
+        disc.position.y = 0.06;
+        hat.add(disc);
+        addOutline(disc, 1.04);
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.08, 10), toonMaterial(0x1c140f));
+        stem.position.set(0.08, 0.14, 0.04);
+        hat.add(stem);
+      } else {
+        const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 0.34, 24), toonMaterial(color));
+        crown.position.y = 0.2;
+        hat.add(crown);
+        addOutline(crown);
+        const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.04, 32), toonMaterial(color));
+        hat.add(brim);
+        addOutline(brim, 1.03);
+        const band = new THREE.Mesh(new THREE.CylinderGeometry(0.225, 0.225, 0.07, 24), toonMaterial(0xc4567a));
+        band.position.y = 0.06;
+        hat.add(band);
+        if (kind === "hat") hat.rotation.z = 0.22;
+      }
+      hat.userData.propKind = "hat";
+      return hat;
+    }
+
+    function eyewearMesh(kind, sockets) {
+      const wear = new THREE.Group();
+      const dark = kind === "sunglasses";
+      const frameColor = dark ? 0x1a1c22 : 0xe7eef8;
+      const lensColor = dark ? 0x24324a : 0xd5e6ff;
+      const lensOpacity = dark ? 0.72 : 0.28;
+      const bridge = sockets.nose_bridge || [0, 0, 0];
+      const leftEar = sockets.left_ear || [-0.55, 0.05, -0.42];
+      const rightEar = sockets.right_ear || [0.55, 0.05, -0.42];
+      const y = bridge[1] + 0.1;
+      const z = bridge[2] + 0.06;
+      [-0.2, 0.2].forEach(function (x) {
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(0.13, dark ? 0.028 : 0.018, 10, 28),
+          toonMaterial(frameColor)
+        );
+        ring.position.set(x, y, z);
+        wear.add(ring);
+        const lens = new THREE.Mesh(
+          new THREE.CircleGeometry(0.115, 24),
+          new THREE.MeshBasicMaterial({
+            color: lensColor,
+            transparent: true,
+            opacity: lensOpacity,
+            depthWrite: false,
+          })
+        );
+        lens.position.set(x, y, z + 0.01);
+        wear.add(lens);
+        const glint = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.045, 0.012),
+          new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            transparent: true,
+            opacity: dark ? 0.85 : 0.55,
+            depthWrite: false,
+          })
+        );
+        glint.position.set(x - 0.03, y + 0.04, z + 0.02);
+        glint.rotation.z = -0.6;
+        wear.add(glint);
+      });
+      const noseBridge = new THREE.Mesh(
+        new THREE.BoxGeometry(0.08, 0.02, 0.02),
+        toonMaterial(frameColor)
+      );
+      noseBridge.position.set(0, y, z);
+      wear.add(noseBridge);
+      [[-0.32, leftEar], [0.32, rightEar]].forEach(function (pair) {
+        const from = new THREE.Vector3(pair[0], y, z);
+        const to = new THREE.Vector3(pair[1][0], pair[1][1], pair[1][2]);
+        const length = Math.max(0.05, from.distanceTo(to));
+        const arm = new THREE.Mesh(
+          new THREE.BoxGeometry(0.02, 0.018, length),
+          toonMaterial(frameColor)
+        );
+        arm.position.copy(from).lerp(to, 0.5);
+        arm.quaternion.setFromUnitVectors(
+          new THREE.Vector3(0, 0, 1),
+          to.clone().sub(from).normalize()
+        );
+        wear.add(arm);
+      });
+      wear.userData.propKind = "eyewear";
+      return wear;
+    }
+
+    function socketStamp(sockets) {
+      return ["crown", "nose_bridge", "left_ear", "right_ear"].map(function (name) {
+        const point = sockets[name] || [0, 0, 0];
+        return point.map(function (value) {
+          return Math.round(Number(value) * 10) / 10;
+        }).join(",");
+      }).join(";");
+    }
+
+    function rebuildProps(slot, head, tint) {
+      const rig = slot.rig;
+      if (!rig) return;
+      const props = head.props || [];
+      const sockets = head.sockets || {};
+      const key = props.join("|") + ":" + (rig.userData.hairLift || 0).toFixed(3) + ":" + socketStamp(sockets);
+      if (key === slot.propsKey) return;
+      slot.propsKey = key;
+      clearProps(rig);
+      const colorIndex = slots.indexOf(slot);
+      const color = tint != null
+        ? tint
+        : PALETTE[((colorIndex % PALETTE.length) + PALETTE.length) % PALETTE.length];
+      props.forEach(function (prop) {
+        if (HAT_NAMES.indexOf(prop) >= 0) {
+          const hat = hatMesh(prop, color);
+          const crown = sockets.crown || [0, 0.55, -0.32];
+          hat.position.set(crown[0], crown[1] + (rig.userData.hairLift || 0), crown[2]);
+          rig.add(hat);
+        } else if (EYEWEAR_NAMES.indexOf(prop) >= 0) {
+          rig.add(eyewearMesh(prop, sockets));
+        }
+      });
+      rig.traverse(function (child) {
+        if (child !== rig) child.renderOrder = 1;
+      });
+    }
+
+    function showFallback(slot, message) {
+      slot.fallback.visible = true;
+      if (message) statusEl.textContent = message;
+    }
+
+    function loadModel(slot, url) {
+      slot.generation += 1;
+      const generation = slot.generation;
+      slot.url = url;
+      slot.propsKey = "";
+      if (slot.vrm) {
+        slot.group.remove(slot.vrm.scene);
+        disposeObject(slot.vrm.scene);
+        slot.vrm = null;
+        slot.rig = null;
+      }
+      slot.fallback.visible = true;
+      loader.load(url, function (gltf) {
+        if (generation !== slot.generation) return;
+        const vrm = gltf.userData.vrm;
+        if (!vrm) {
+          showFallback(slot, "That file is not a VRM avatar.");
+          return;
+        }
+        VRMUtils.removeUnnecessaryVertices(gltf.scene);
+        VRMUtils.combineSkeletons(gltf.scene);
+        if (VRMUtils.combineMorphs) VRMUtils.combineMorphs(vrm);
+        if (VRMUtils.rotateVRM0) VRMUtils.rotateVRM0(vrm);
+        vrm.scene.traverse(function (obj) { obj.frustumCulled = false; });
+        slot.group.add(vrm.scene);
+        vrm.scene.updateMatrixWorld(true);
+        const leftEye = bone(vrm, "leftEye", true);
+        const rightEye = bone(vrm, "rightEye", true);
+        if (leftEye && rightEye) {
+          const left = new THREE.Vector3();
+          const right = new THREE.Vector3();
+          leftEye.getWorldPosition(left);
+          rightEye.getWorldPosition(right);
+          vrm.scene.position.y -= (left.y + right.y) / 2 - EYE_LINE;
+        }
+        relaxArms(vrm);
+        slot.vrm = vrm;
+        slot.rig = attachRig(slot, vrm);
+        slot.fallback.visible = false;
+        const head = (state.heads || [])[slots.indexOf(slot)];
+        if (head) rebuildProps(slot, head);
+      }, undefined, function () {
+        if (generation !== slot.generation) return;
+        showFallback(slot, "Could not load a VRM avatar. Showing a stand-in.");
+      });
+    }
+
+    function syncModels(heads) {
+      ensureSlots(heads.length);
+      layout(heads.length);
+      heads.forEach(function (head, index) {
+        const slot = slots[index];
+        const url = head.model || "";
+        if (url && url !== slot.url) loadModel(slot, url);
+        if (slot.rig) rebuildProps(slot, head);
+        else if (slot.fallback.userData.headPivot && !slot.fallback.userData.rigged) {
+          const pivot = slot.fallback.userData.headPivot;
+          const rig = new THREE.Group();
+          rig.scale.setScalar(0.26);
+          pivot.add(rig);
+          slot.rig = rig;
+          slot.fallback.userData.rigged = true;
+          rebuildProps(slot, head);
+        }
+        const strong = slot.plate.querySelector("strong");
+        const span = slot.plate.querySelector("span");
+        strong.textContent = head.name;
+        span.textContent = head.emotion ? head.viseme + " · " + head.emotion : head.viseme;
+        slot.plate.classList.toggle("selected", selectedTarget === head.name);
+      });
+    }
+
+    function mouthAt(head, now) {
+      const elapsed = (now - stateAt) / 1000;
+      const events = (head && head.timeline) || [];
+      let chosen = null;
+      for (let index = 0; index < events.length; index += 1) {
+        const event = events[index];
+        if (event.t <= elapsed && elapsed < event.t + event.duration) chosen = event;
+      }
+      if (chosen) return chosen;
+      return {
+        viseme: head ? head.viseme : "rest",
+        weight: head && head.weight != null ? head.weight : 1,
+        emotion: head && head.emotion,
+        pitch: head && head.pitch,
+      };
+    }
+
+    function animateSlot(slot, head, dt, now) {
+      const singing = !!(head && head.singing);
+      slot.halo.material.opacity = damp(slot.halo.material.opacity, singing ? 0.28 : 0.0, 6, dt);
+      const vrm = slot.vrm;
+      if (!vrm) return;
+      const current = mouthAt(head, now);
+      const viseme = current.viseme || "rest";
+      const opening = current.weight == null ? 1 : current.weight;
+      const mouth = { aa: 0.9, ee: 0.7, ih: 0.55, oh: 0.85, ou: 0.75 };
+      const rate = viseme === "mm" ? 40 : 16;
+      VISEMES.forEach(function (name) {
+        let target = viseme === "mm" || viseme === "rest" ? 0 : (name === viseme ? (mouth[name] || 0) * opening : 0);
+        if (singing && current.pitch != null && target > 0) {
+          target *= 0.86 + 0.14 * Math.sin(now / 90);
+        }
+        slot.weights[name] = damp(slot.weights[name] || 0, target, rate, dt);
+        setExpr(vrm, name, slot.weights[name]);
+      });
+      const emotion = current.emotion;
+      const emotionMap = {
+        happy: "happy",
+        excited: "happy",
+        sad: "sad",
+        angry: "angry",
+        shy: "relaxed",
+        surprised: "surprised",
+        calm: "relaxed",
+      };
+      const emotionScale = viseme && viseme !== "rest" ? 0.25 : 1;
+      EMOTIONS.forEach(function (name) {
+        const target = (emotionMap[emotion] === name ? 0.75 : 0) * emotionScale;
+        slot.emotionWeights[name] = damp(slot.emotionWeights[name] || 0, target, 6, dt);
+        setExpr(vrm, name, slot.emotionWeights[name]);
+      });
+      slot.blink += dt;
+      if (!slot.blinking && slot.blink >= slot.nextBlink) slot.blinking = true;
+      let blinkValue = 0;
+      if (slot.blinking) {
+        const phase = (slot.blink - slot.nextBlink) / 0.16;
+        if (phase >= 1) {
+          slot.blinking = false;
+          slot.blink = 0;
+          slot.nextBlink = 2.2 + Math.random() * 3.2;
+        } else {
+          blinkValue = Math.sin(Math.PI * phase);
+        }
+      }
+      setExpr(vrm, "blink", blinkValue);
+      const pitch = current.pitch != null ? current.pitch : 1;
+      const nod = singing ? clamp((pitch - 1) * -0.28, -0.28, 0.22) : 0;
+      const sway = singing ? Math.sin(now / 420) * 0.07 : 0;
+      slot.headX = damp(slot.headX, nod, 5, dt);
+      slot.headZ = damp(slot.headZ, sway, 4, dt);
+      slot.neckX = damp(slot.neckX, nod * 0.45, 4, dt);
+      const headBone = bone(vrm, "head", false);
+      const neckBone = bone(vrm, "neck", false);
+      if (headBone) {
+        headBone.rotation.x = slot.headX;
+        headBone.rotation.z = slot.headZ;
+      }
+      if (neckBone) neckBone.rotation.x = slot.neckX;
+      vrm.update(dt);
+    }
+
+    function placePlates() {
+      const rect = canvas.getBoundingClientRect();
+      slots.forEach(function (slot, index) {
+        if (slot.plate.hidden) return;
+        const point = new THREE.Vector3(slot.group.position.x, EYE_LINE - 0.46, 0.12);
+        point.project(camera);
+        const x = rect.left + (point.x * 0.5 + 0.5) * rect.width;
+        const y = rect.top + (-point.y * 0.5 + 0.5) * rect.height;
+        slot.plate.style.left = x + "px";
+        slot.plate.style.top = y + "px";
+        slot.plate.style.opacity = index < (state.heads || []).length ? "1" : "0";
+      });
+    }
+
+    function resize() {
+      const width = Math.max(1, canvas.clientWidth);
+      const height = Math.max(1, canvas.clientHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      fitted = false;
+      layout(Math.max(1, (state.heads || []).length || slots.length));
+      resizePip();
+    }
+
+    const AR_FOV = 63;
+    const USER_COLOR = 0x3d6b8a;
+    const PROP_LABELS = {
+      hat: "Hat",
+      top_hat: "Top Hat",
+      beanie: "Beanie",
+      wizard_hat: "Wizard Hat",
+      beret: "Beret",
+      glasses: "Glasses",
+      sunglasses: "Sunglasses",
+    };
+    const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+    const VISION_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm";
+
+    const pipEl = document.getElementById("pip");
+    const camVideo = document.getElementById("cam");
+    const arCanvas = document.getElementById("ar");
+    const wardrobeEl = document.getElementById("wardrobe");
+    const arScene = new THREE.Scene();
+    const arCamera = new THREE.PerspectiveCamera(AR_FOV, 4 / 3, 0.01, 100);
+    const arRenderer = new THREE.WebGLRenderer({ canvas: arCanvas, antialias: true, alpha: true });
+    arRenderer.setClearColor(0x000000, 0);
+    arRenderer.outputColorSpace = THREE.SRGBColorSpace;
+    arScene.add(new THREE.AmbientLight(0xfff4ea, 0.85));
+    const arKey = new THREE.DirectionalLight(0xfff7ee, 2.0);
+    arKey.position.set(0.4, 1.2, 1.6);
+    arScene.add(arKey);
+
+    const userRig = new THREE.Group();
+    userRig.name = "userRig";
+    userRig.visible = false;
+    arScene.add(userRig);
+    const occluder = new THREE.Mesh(
+      new THREE.SphereGeometry(0.5, 28, 20),
+      new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true })
+    );
+    occluder.scale.set(0.82, 0.86, 0.7);
+    occluder.position.set(0, -0.08, -0.48);
+    occluder.renderOrder = -1;
+    occluder.frustumCulled = false;
+    userRig.add(occluder);
+    const propsGroup = new THREE.Group();
+    propsGroup.name = "socketRig";
+    propsGroup.userData.hairLift = 0.1;
+    userRig.add(propsGroup);
+    const userSlot = { rig: propsGroup, propsKey: "" };
+
+    const _nose = new THREE.Vector3();
+    const _crown = new THREE.Vector3();
+    const _leftEar = new THREE.Vector3();
+    const _rightEar = new THREE.Vector3();
+    const _eyeMid = new THREE.Vector3();
+    const _eyeTmp = new THREE.Vector3();
+    const _earSpan = new THREE.Vector3();
+    const _upSpan = new THREE.Vector3();
+    const _axisZ = new THREE.Vector3();
+    const _axisY = new THREE.Vector3();
+    const _axisX = new THREE.Vector3();
+    const _basis = new THREE.Matrix4();
+    const _targetQuat = new THREE.Quaternion();
+    const _inverseQuat = new THREE.Quaternion();
+    const _localPoint = new THREE.Vector3();
+
+    let landmarker = null;
+    let landmarkerPromise = null;
+    let camStream = null;
+    let cameraRunning = false;
+    let cameraStarting = false;
+    let cameraAutostarted = false;
+    let cameraError = "";
+    let liveSockets = null;
+    let lastFaceAt = 0;
+    let lastVideoTime = -1;
+    let detectStamp = 0;
+    let wardrobeKey = "";
+
+    function resizePip() {
+      if (pipEl.hidden) return;
+      const width = pipEl.clientWidth || 220;
+      const aspect = camVideo.videoWidth > 0 && camVideo.videoHeight > 0
+        ? camVideo.videoWidth / camVideo.videoHeight
+        : 4 / 3;
+      const height = Math.max(1, Math.round(width / aspect));
+      pipEl.style.height = height + "px";
+      arRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      arRenderer.setSize(width, height, false);
+      arCamera.aspect = aspect;
+      arCamera.fov = AR_FOV;
+      arCamera.updateProjectionMatrix();
+    }
+
+    function round3(value) {
+      return Math.round(value * 1000) / 1000;
+    }
+
+    function landmarkToCamera(lm, faceZ, out) {
+      const faceDepth = Math.abs(faceZ);
+      const tan = Math.tan(THREE.MathUtils.degToRad(arCamera.fov) / 2);
+      const aspect = arCamera.aspect || (4 / 3);
+      const visibleWidth = 2 * faceDepth * tan * aspect;
+      const z = Math.min(-0.05, faceZ - (lm.z || 0) * visibleWidth);
+      out.set(
+        (lm.x - 0.5) * 2 * Math.abs(z) * tan * aspect,
+        -(lm.y - 0.5) * 2 * Math.abs(z) * tan,
+        z
+      );
+      return out;
+    }
+
+    function toLocalArray(worldPoint, origin, quat, width) {
+      _inverseQuat.copy(quat).invert();
+      _localPoint.copy(worldPoint).sub(origin).applyQuaternion(_inverseQuat);
+      if (width > 1e-6) _localPoint.divideScalar(width);
+      return [
+        round3(_localPoint.x),
+        round3(_localPoint.y),
+        round3(_localPoint.z),
+      ];
+    }
+
+    function faceDepthFrom(result) {
+      const matrices = result.facialTransformationMatrixes;
+      if (!matrices || !matrices.length || !matrices[0].data) return -0.6;
+      const tz = matrices[0].data[14];
+      if (!Number.isFinite(tz)) return -0.6;
+      const meters = Math.abs(tz) >= 2.5 ? tz * 0.01 : tz;
+      if (Math.abs(meters) < 0.05) return -0.6;
+      return -Math.abs(meters);
+    }
+
+    function computeHeadBasis(result, earSpan, upSpan) {
+      let usedMatrix = false;
+      const matrices = result.facialTransformationMatrixes;
+      if (matrices && matrices.length && matrices[0].data && matrices[0].data.length >= 11) {
+        const d = matrices[0].data;
+        _axisX.set(d[0], d[1], d[2]);
+        _axisY.set(d[4], d[5], d[6]);
+        if (
+          Number.isFinite(_axisX.lengthSq()) &&
+          Number.isFinite(_axisY.lengthSq()) &&
+          _axisX.lengthSq() > 1e-8 &&
+          _axisY.lengthSq() > 1e-8
+        ) {
+          if (_axisX.dot(earSpan) < 0) _axisX.negate();
+          if (_axisY.dot(upSpan) < 0) _axisY.negate();
+          usedMatrix = true;
+        }
+      }
+      if (!usedMatrix) {
+        _axisX.copy(earSpan);
+        _axisY.copy(upSpan);
+      }
+      if (_axisX.lengthSq() < 1e-8) _axisX.set(1, 0, 0);
+      _axisX.normalize();
+      _axisY.addScaledVector(_axisX, -_axisY.dot(_axisX));
+      if (_axisY.lengthSq() < 1e-8) _axisY.set(0, 1, 0);
+      _axisY.normalize();
+      _axisZ.crossVectors(_axisX, _axisY);
+      if (_axisZ.lengthSq() < 1e-8) _axisZ.set(0, 0, 1);
+      _axisZ.normalize();
+      _axisY.crossVectors(_axisZ, _axisX).normalize();
+      _basis.makeBasis(_axisX, _axisY, _axisZ);
+      _targetQuat.setFromRotationMatrix(_basis).normalize();
+    }
+
+    function syncUserProps() {
+      const you = state.you || {};
+      rebuildProps(userSlot, {
+        props: you.props || [],
+        sockets: liveSockets || you.sockets || {},
+      }, USER_COLOR);
+    }
+
+    function loadLandmarker() {
+      return import("@mediapipe/tasks-vision").then(function (vision) {
+        return vision.FilesetResolver.forVisionTasks(VISION_WASM).then(function (files) {
+          const options = {
+            runningMode: "VIDEO",
+            numFaces: 1,
+            outputFacialTransformationMatrixes: true,
+          };
+          return vision.FaceLandmarker.createFromOptions(files, {
+            baseOptions: { modelAssetPath: FACE_MODEL, delegate: "GPU" },
+            ...options,
+          }).catch(function () {
+            return vision.FaceLandmarker.createFromOptions(files, {
+              baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
+              ...options,
+            });
+          });
+        });
+      });
+    }
+
+    function ensureLandmarker() {
+      if (landmarker) return Promise.resolve(landmarker);
+      if (!landmarkerPromise) {
+        landmarkerPromise = loadLandmarker().then(function (created) {
+          landmarker = created;
+          return created;
+        }, function (err) {
+          landmarkerPromise = null;
+          throw err;
+        });
+      }
+      return landmarkerPromise;
+    }
+
+    function stopCamera() {
+      cameraRunning = false;
+      if (camStream) {
+        camStream.getTracks().forEach(function (track) { track.stop(); });
+        camStream = null;
+      }
+      camVideo.srcObject = null;
+      liveSockets = null;
+      userRig.visible = false;
+      pipEl.hidden = true;
+      wardrobeKey = "";
+      renderWardrobe();
+    }
+
+    async function startCamera() {
+      if (cameraRunning || cameraStarting) return;
+      cameraStarting = true;
+      cameraError = "";
+      wardrobeKey = "";
+      renderWardrobe();
+      try {
+        await ensureLandmarker();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        camStream = stream;
+        camVideo.srcObject = stream;
+        await camVideo.play();
+        cameraRunning = true;
+        pipEl.hidden = false;
+        resizePip();
+      } catch (err) {
+        cameraError = err && err.message ? err.message : "Camera unavailable";
+        if (camStream) {
+          camStream.getTracks().forEach(function (track) { track.stop(); });
+          camStream = null;
+        }
+        camVideo.srcObject = null;
+        cameraRunning = false;
+        pipEl.hidden = true;
+      } finally {
+        cameraStarting = false;
+        wardrobeKey = "";
+        renderWardrobe();
+      }
+    }
+
+    function maybeAutostartCamera() {
+      if (cameraAutostarted || !state.camera || cameraRunning || cameraStarting) return;
+      cameraAutostarted = true;
+      startCamera();
+    }
+
+    function trackFace(dt) {
+      if (!cameraRunning || !landmarker || camVideo.readyState < 2) return;
+      if (camVideo.currentTime === lastVideoTime) return;
+      lastVideoTime = camVideo.currentTime;
+      const now = Math.round(performance.now());
+      detectStamp = now > detectStamp ? now : detectStamp + 1;
+      let result;
+      try {
+        result = landmarker.detectForVideo(camVideo, detectStamp);
+      } catch (err) {
+        return;
+      }
+      const landmarks = result && result.faceLandmarks && result.faceLandmarks[0];
+      if (!landmarks || landmarks.length < 363) {
+        if (lastFaceAt && performance.now() - lastFaceAt > 400) userRig.visible = false;
+        return;
+      }
+      const faceZ = faceDepthFrom(result);
+      landmarkToCamera(landmarks[168], faceZ, _nose);
+      landmarkToCamera(landmarks[10], faceZ, _crown);
+      landmarkToCamera(landmarks[127], faceZ, _leftEar);
+      landmarkToCamera(landmarks[356], faceZ, _rightEar);
+      const width = _leftEar.distanceTo(_rightEar);
+      if (width < 1e-4) return;
+      _eyeMid.set(0, 0, 0);
+      landmarkToCamera(landmarks[33], faceZ, _eyeTmp);
+      _eyeMid.add(_eyeTmp);
+      landmarkToCamera(landmarks[133], faceZ, _eyeTmp);
+      _eyeMid.add(_eyeTmp);
+      landmarkToCamera(landmarks[263], faceZ, _eyeTmp);
+      _eyeMid.add(_eyeTmp);
+      landmarkToCamera(landmarks[362], faceZ, _eyeTmp);
+      _eyeMid.add(_eyeTmp).multiplyScalar(0.25);
+      _earSpan.copy(_rightEar).sub(_leftEar);
+      _upSpan.copy(_crown).sub(_nose);
+      computeHeadBasis(result, _earSpan, _upSpan);
+      const wasHidden = !userRig.visible;
+      userRig.visible = true;
+      lastFaceAt = performance.now();
+      if (wasHidden) {
+        userRig.position.copy(_nose);
+        userRig.quaternion.copy(_targetQuat);
+        userRig.scale.setScalar(width);
+      } else {
+        const gain = 1 - Math.exp(-16 * dt);
+        userRig.position.lerp(_nose, gain);
+        userRig.quaternion.slerp(_targetQuat, gain);
+        const next = userRig.scale.x + (width - userRig.scale.x) * gain;
+        userRig.scale.setScalar(next);
+      }
+      const eyeLocal = toLocalArray(_eyeMid, _nose, _targetQuat, width);
+      const crownLocal = toLocalArray(_crown, _nose, _targetQuat, width);
+      liveSockets = {
+        nose_bridge: [eyeLocal[0], round3(eyeLocal[1] - 0.1), -0.02],
+        crown: [crownLocal[0], round3(crownLocal[1] + 0.08), round3(crownLocal[2] - 0.24)],
+        left_ear: toLocalArray(_leftEar, _nose, _targetQuat, width),
+        right_ear: toLocalArray(_rightEar, _nose, _targetQuat, width),
+      };
+      syncUserProps();
+    }
+
+    function propNames() {
+      const catalog = state.prop_catalog || {};
+      const hats = catalog.hats || HAT_NAMES;
+      const eyewear = catalog.eyewear || EYEWEAR_NAMES;
+      return hats.concat(eyewear);
+    }
+
+    function propsFor(name) {
+      if (name === "You") return (state.you && state.you.props) || [];
+      const head = (state.heads || []).find(function (item) { return item.name === name; });
+      return head ? (head.props || []) : [];
+    }
+
+    function targetWears(prop) {
+      if (selectedTarget === "all") {
+        const people = ["You"].concat((state.heads || []).map(function (head) { return head.name; }));
+        return people.length > 0 && people.every(function (name) {
+          return propsFor(name).indexOf(prop) >= 0;
+        });
+      }
+      return propsFor(selectedTarget).indexOf(prop) >= 0;
+    }
+
+    function knownTargets() {
+      return ["You"].concat((state.heads || []).map(function (head) { return head.name; }), ["all"]);
+    }
+
+    function selectTarget(name) {
+      selectedTarget = name;
+      wardrobeKey = "";
+      pipEl.classList.toggle("selected", name === "You");
+      renderWardrobe();
+      syncModels(state.heads || []);
+    }
+
+    async function postProp(target, prop, action) {
+      const response = await fetch("/props", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: target, prop: prop, action: action }),
+      });
+      if (!response.ok) return;
+      state = await response.json();
+      stateAt = performance.now();
+      syncModels(state.heads || []);
+      syncUserProps();
+      wardrobeKey = "";
+      renderWardrobe();
+    }
+
+    function renderWardrobe() {
+      const targets = knownTargets();
+      if (targets.indexOf(selectedTarget) < 0) selectedTarget = "You";
+      const signature = JSON.stringify({
+        targets: targets,
+        selected: selectedTarget,
+        camera: cameraRunning,
+        starting: cameraStarting,
+        error: cameraError,
+        you: propsFor("You"),
+        heads: (state.heads || []).map(function (head) { return [head.name, head.props || []]; }),
+        catalog: propNames(),
+      });
+      if (signature === wardrobeKey) return;
+      wardrobeKey = signature;
+      pipEl.classList.toggle("selected", selectedTarget === "You");
+      wardrobeEl.replaceChildren();
+      const cameraButton = document.createElement("button");
+      cameraButton.type = "button";
+      cameraButton.textContent = cameraRunning ? "Cam On" : (cameraStarting ? "Cam…" : "Cam Off");
+      cameraButton.setAttribute("aria-pressed", cameraRunning ? "true" : "false");
+      if (cameraError) cameraButton.title = cameraError;
+      cameraButton.addEventListener("click", function () {
+        if (cameraRunning) stopCamera();
+        else startCamera();
+      });
+      wardrobeEl.appendChild(cameraButton);
+      targets.forEach(function (name) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = name === "all" ? "All" : name;
+        button.setAttribute("aria-pressed", selectedTarget === name ? "true" : "false");
+        button.addEventListener("click", function () { selectTarget(name); });
+        wardrobeEl.appendChild(button);
+      });
+      propNames().forEach(function (prop) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = PROP_LABELS[prop] || prop;
+        button.setAttribute("aria-pressed", targetWears(prop) ? "true" : "false");
+        button.addEventListener("click", function () { postProp(selectedTarget, prop, "toggle"); });
+        wardrobeEl.appendChild(button);
+      });
+      const clearButton = document.createElement("button");
+      clearButton.type = "button";
+      clearButton.textContent = "Clear";
+      clearButton.addEventListener("click", function () { postProp(selectedTarget, null, "clear"); });
+      wardrobeEl.appendChild(clearButton);
+    }
+
+    pipEl.addEventListener("click", function () { selectTarget("You"); });
+    camVideo.addEventListener("loadedmetadata", resizePip);
+
+    const clock = new THREE.Clock();
+    function frame() {
+      requestAnimationFrame(frame);
+      const dt = Math.min(0.05, clock.getDelta());
+      const now = performance.now();
+      const heads = state.heads || [];
+      slots.forEach(function (slot, index) {
+        if (index < heads.length) animateSlot(slot, heads[index], dt, now);
+      });
+      trackFace(dt);
+      controls.update();
+      renderer.render(scene, camera);
+      if (cameraRunning && !pipEl.hidden) arRenderer.render(arScene, arCamera);
+      placePlates();
+    }
+
+    canvas.addEventListener("dblclick", function () {
+      camera.position.copy(homeCamera);
+      controls.target.copy(homeTarget);
+      controls.update();
+    });
+
+    window.addEventListener("dragover", function (event) {
+      event.preventDefault();
+    });
+    window.addEventListener("drop", function (event) {
+      event.preventDefault();
+      const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+      if (!file || !slots.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const count = Math.max(1, (state.heads || []).length);
+      const index = clamp(Math.floor((event.clientX - rect.left) / (rect.width / count)), 0, count - 1);
+      loadModel(slots[index], URL.createObjectURL(file));
+    });
+
+    async function poll() {
+      try {
+        const response = await fetch("/state", { cache: "no-store" });
+        if (response.ok) {
+          state = await response.json();
+          stateAt = performance.now();
+          syncModels(state.heads || []);
+        }
+      } catch (err) {
+        // Keep the last snapshot if the poll misses a beat.
+      }
+      statusEl.textContent = describe(state);
+      statusEl.style.color = state.listening ? "#7fd1ae" : "#b7b3ab";
+      syncUserProps();
+      renderWardrobe();
+      maybeAutostartCamera();
+      window.setTimeout(poll, 50);
+    }
+
+    window.addEventListener("resize", resize);
+    resize();
+    requestAnimationFrame(resize);
+    frame();
+    poll();
+  </script>
+</body>
+</html>

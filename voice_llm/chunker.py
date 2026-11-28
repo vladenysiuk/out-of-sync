@@ -1,4 +1,4 @@
-"""Turn a token stream into speakable segments."""
+"""Turn a token stream into speakable, rappable, or singable segments."""
 
 from __future__ import annotations
 
@@ -6,9 +6,17 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from voice_llm.markup import NOTE_RE, SING_CLOSE, SING_OPEN, emotion_from_tag
+from voice_llm.markup import (
+    NOTE_RE,
+    RAP_CLOSE,
+    RAP_OPEN,
+    SING_CLOSE,
+    SING_OPEN,
+    emotion_from_tag,
+)
 
 SingFlush = Literal["block", "note"]
+SegmentKind = Literal["speech", "sing", "rap"]
 
 ABBREVIATIONS = {
     "mr",
@@ -35,11 +43,12 @@ _TAG_COMPLETE = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)=([^\]]*)\]")
 _TAG_OPEN = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*=[^\]]*$")
 _TAG_NAME = re.compile(r"\[[A-Za-z_]*$")
 _STRIP_TAGS = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*=[^\]]*\]")
+_RAP_BAR_SEP = re.compile(r"[/\n]+")
 
 
 @dataclass(frozen=True)
 class Segment:
-    kind: Literal["speech", "sing"]
+    kind: SegmentKind
     text: str
     emotion: str | None
     index: int
@@ -143,10 +152,11 @@ def _split_notes(text: str, *, final: bool) -> tuple[list[str], str]:
 
 
 class Chunker:
-    """Accumulate tokens and emit speech or sing segments.
+    """Accumulate tokens and emit speech, rap, or sing segments.
 
     ``sing_flush="block"`` waits for ``[/sing]``. ``sing_flush="note"`` emits
-    each complete syllable as soon as it arrives.
+    each complete syllable as soon as it arrives. ``[rap]...[/rap]`` flushes
+    each ``/``- or newline-delimited bar as soon as it completes.
     """
 
     def __init__(self, *, sing_flush: SingFlush = "block") -> None:
@@ -154,6 +164,7 @@ class Chunker:
         self.emotion: str | None = None
         self._count = 0
         self._in_sing = False
+        self._in_rap = False
         self.sing_flush: SingFlush = sing_flush
 
     def push(self, token: str) -> list[Segment]:
@@ -164,11 +175,13 @@ class Chunker:
     def finish(self) -> list[Segment]:
         return self._drain(final=True)
 
-    def _emit(self, kind: Literal["speech", "sing"], text: str) -> Segment | None:
+    def _emit(self, kind: SegmentKind, text: str) -> Segment | None:
         cleaned = text.strip()
-        if kind == "speech":
+        if kind in ("speech", "rap"):
             cleaned = _STRIP_TAGS.sub("", cleaned)
-            cleaned = cleaned.replace(SING_OPEN, "").replace(SING_CLOSE, "").strip()
+            for marker in (SING_OPEN, SING_CLOSE, RAP_OPEN, RAP_CLOSE):
+                cleaned = re.sub(re.escape(marker), "", cleaned, flags=re.IGNORECASE)
+            cleaned = cleaned.strip()
         if not cleaned:
             return None
         segment = Segment(kind, cleaned, self.emotion, self._count)
@@ -176,13 +189,23 @@ class Chunker:
         return segment
 
     def _inspect_tag(self, buf: str) -> str:
-        if not buf.startswith("["):
+        low = buf.lower()
+        if not low.startswith("["):
             return "literal"
-        if buf.startswith(SING_OPEN):
+        if low.startswith(SING_OPEN):
             return "sing"
-        if buf.startswith(SING_CLOSE):
+        if low.startswith(SING_CLOSE):
             return "close_sing"
-        if SING_OPEN.startswith(buf) or SING_CLOSE.startswith(buf):
+        if low.startswith(RAP_OPEN):
+            return "rap"
+        if low.startswith(RAP_CLOSE):
+            return "close_rap"
+        if (
+            SING_OPEN.startswith(low)
+            or SING_CLOSE.startswith(low)
+            or RAP_OPEN.startswith(low)
+            or RAP_CLOSE.startswith(low)
+        ):
             return "wait"
         if _TAG_COMPLETE.match(buf):
             return "tag"
@@ -235,6 +258,11 @@ class Chunker:
                     out.append(segment)
                 continue
 
+            if self._in_rap:
+                if self._drain_rap(out, final=final):
+                    continue
+                return out
+
             if self.buf.startswith("["):
                 status = self._inspect_tag(self.buf)
                 if status == "wait":
@@ -247,6 +275,13 @@ class Chunker:
                     continue
                 if status == "close_sing":
                     self.buf = self.buf[len(SING_CLOSE) :]
+                    continue
+                if status == "rap":
+                    self.buf = self.buf[len(RAP_OPEN) :]
+                    self._in_rap = True
+                    continue
+                if status == "close_rap":
+                    self.buf = self.buf[len(RAP_CLOSE) :]
                     continue
                 if status == "tag":
                     self._consume_tag()
@@ -297,4 +332,34 @@ class Chunker:
             self._in_sing = False
             return False
         self.buf = rest + (self.buf[-hold:] if hold else "")
+        return False
+
+    def _emit_bars(self, out: list[Segment], raw: str) -> None:
+        for bar in _RAP_BAR_SEP.split(raw):
+            segment = self._emit("rap", bar)
+            if segment:
+                out.append(segment)
+
+    def _drain_rap(self, out: list[Segment], *, final: bool) -> bool:
+        """Emit completed rap bars. Return True when ``[/rap]`` has closed."""
+        close_at = self.buf.lower().find(RAP_CLOSE)
+        if close_at >= 0:
+            self._emit_bars(out, self.buf[:close_at])
+            self.buf = self.buf[close_at + len(RAP_CLOSE) :]
+            self._in_rap = False
+            return True
+
+        hold = 0 if final else _suffix_prefix_len(self.buf.lower(), RAP_CLOSE)
+        region = self.buf[:-hold] if hold else self.buf
+        if final:
+            self._emit_bars(out, region)
+            self.buf = ""
+            self._in_rap = False
+            return False
+
+        last_sep = max(region.rfind("/"), region.rfind("\n"))
+        if last_sep >= 0:
+            self._emit_bars(out, region[:last_sep])
+            tail = region[last_sep + 1 :]
+            self.buf = tail + (self.buf[-hold:] if hold else "")
         return False

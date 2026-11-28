@@ -4,8 +4,11 @@ version = "0.1.0"
 description = "Streaming voice LLM client"
 requires-python = ">=3.11"
 dependencies = [
+    "huggingface-hub>=0.30.2",
     "httpx2>=2",
     "numpy>=2.0",
+    "onnx>=1.16",
+    "onnx-asr>=0.12",
     "onnxruntime>=1.29",
     "openai>=1.50",
     "piper-tts>=1.8",
@@ -22,6 +25,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["voice_llm*"]
+
+[tool.setuptools.package-data]
+voice_llm = ["stage.html"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
