@@ -1,0 +1,7 @@
+hosts.env
+__pycache__/
+.pytest_cache/
+.venv/
+logs/
+*.egg-info/
+.eggs/

@@ -1,0 +1,4 @@
+
+[sing]
+Cha(C4,0.5) la(C4,0.5) head(C4,0.5) cha(E4,0.5) la(C4,0.5) head(C4,0.5) cha(E4,1) la(C4,0.5) head(C4,0.5) cha(E4,1) la(C4,1)head(C4,1) cha(E4,0.5) la(C4,0.5) head(C4,0.5) cha(E4,0.5) la(C4,0.5) head(C4,0.5) cha(E4,1) la(C4,0.5) head(C4,0.5) cha(E4,2) We(C4,1) are(C4,0.5) the(C4,0.5) hope(C4,1) of(C4,1) the(C4,1) world(C4,2) We(C4,1) are(C4,0.5) the(C4,0.5) chi(C4,1) ldren(C4,1) of(C4,1) light(C4,2)
+[/sing]
