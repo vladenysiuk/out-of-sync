@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -114,7 +115,7 @@ PLACE_CATALOG: tuple[tuple[str, str, str], ...] = (
 )
 
 # id, button label, filename under voice_llm/motions.
-# The first three ship in the repo. The VRMA_0N files are the free VRoid pack.
+# idle, walk, and dance are CC0. VRMA_01–07 are the VRoid motion pack.
 MOTION_CATALOG: tuple[tuple[str, str, str], ...] = (
     ("idle", "Idle", "idle.vrma"),
     ("walk", "Walk", "walk.vrma"),
@@ -368,6 +369,20 @@ def load_prop_bytes(prop: str, *, cache_dir: Path | None = None) -> bytes:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
     return target.read_bytes()
+
+
+def warmup_stage_assets(*, cache_dir: Path | None = None) -> None:
+    """Read or download every catalog prop mesh before the stage page opens."""
+    names = list(prop_model_urls())
+    if not names:
+        return
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        futures = [pool.submit(load_prop_bytes, name, cache_dir=cache_dir) for name in names]
+        for future in futures:
+            try:
+                future.result()
+            except FileNotFoundError:
+                pass
 
 
 @dataclass(frozen=True)

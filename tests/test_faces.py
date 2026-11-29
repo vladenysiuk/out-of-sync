@@ -7,6 +7,8 @@ import pytest
 
 from voice_llm.chorus import Utterance, _play_utterance, parse_args
 from voice_llm.config import load_config
+from pathlib import Path
+
 from voice_llm.faces import (
     DEFAULT_SOCKETS,
     GESTURE_NAMES,
@@ -16,8 +18,10 @@ from voice_llm.faces import (
     FaceStage,
     canonical_gesture,
     gesture_utterance,
+    prop_model_urls,
     viseme_for,
     viseme_for_phoneme,
+    warmup_stage_assets,
 )
 from voice_llm.listen import has_speech_words, normalize_transcript
 from voice_llm.sing import SAMPLE_RATE, MouthPlan, VisemeSpan, VoiceMixer, fit_viseme_spans, samples_to_wav
@@ -206,6 +210,23 @@ def test_stage_serves_a_local_vrm(tmp_path) -> None:
     assert missing.handle("/models/0.vrm")[0] == 404
 
 
+def test_warmup_stage_assets_loads_every_prop_model(monkeypatch) -> None:
+    seen: list[tuple[str, Path | None]] = []
+
+    def fake(prop: str, *, cache_dir: Path | None = None) -> bytes:
+        seen.append((prop, cache_dir))
+        if prop == "glasses":
+            raise FileNotFoundError(prop)
+        return b"glb"
+
+    monkeypatch.setattr("voice_llm.faces.load_prop_bytes", fake)
+    cache = Path("stage-props")
+    warmup_stage_assets(cache_dir=cache)
+    assert {(prop, folder) for prop, folder in seen} == {
+        (name, cache) for name in prop_model_urls()
+    }
+
+
 def test_stage_serves_prop_models_from_cache_or_bundle(tmp_path, monkeypatch) -> None:
     glasses = b"glTF" + b"glasses-bytes"
     (tmp_path / "glasses.glb").write_bytes(glasses)
@@ -247,9 +268,10 @@ def test_stage_serves_motion_clips() -> None:
     assert body[:4] == b"glTF"
     assert stage.handle("/motions/idle.vrma")[0] == 200
     assert stage.handle("/motions/walk.vrma")[0] == 200
-    missing = stage.handle("/motions/VRMA_01.vrma")
-    assert missing[0] == 404
-    assert missing[2] == b"motion not found"
+    show = stage.handle("/motions/VRMA_01.vrma")
+    assert show[0] == 200
+    assert show[2][:4] == b"glTF"
+    assert stage.handle("/motions/VRMA_07.vrma")[0] == 200
     assert stage.handle("/motions/not_a_motion.vrma")[0] == 404
     motions = {item["id"]: item for item in stage.snapshot()["motions"]}
     assert list(motions) == [
@@ -258,8 +280,8 @@ def test_stage_serves_motion_clips() -> None:
     ]
     assert motions["dance"]["url"] == "/motions/dance.vrma"
     assert motions["dance"]["kind"] == "clip"
-    assert motions["wave"]["url"] is None
-    assert motions["wave"]["file"] == "VRMA_02.vrma"
+    assert motions["wave"]["url"] == "/motions/VRMA_02.vrma"
+    assert motions["squat"]["url"] == "/motions/VRMA_07.vrma"
     assert motions["nyancat"]["kind"] == "effect"
     assert motions["nyancat"]["url"] is None
 
@@ -285,17 +307,33 @@ def test_prepare_motion_clip_keeps_rotations_and_unwraps_vrm0() -> None:
     script = fn_match.group(1) + """
     const clip = { tracks: [
       { name: "hips.quaternion", values: [1, 2, 3, 4] },
+      { name: "Normalized_J_Bip_L_UpperArm.quaternion", values: [0, 0, 0, 1] },
+      { name: "Normalized_J_Bip_L_Hand.quaternion", values: [0, 1, 0, 0] },
+      { name: "Normalized_J_Bip_L_Thumb1.quaternion", values: [1, 0, 0, 0] },
       { name: "happy.weight", values: [1] },
       { name: "VRMLookAtQuaternionProxy.quaternion", values: [0, 0, 0, 1] },
       { name: "hips.position", values: [1, 2, 3, 4, 5, 6] },
     ]};
     prepareMotionClip(clip);
     const names = clip.tracks.map(function (track) { return track.name; });
-    if (names.join(",") !== "hips.quaternion") throw new Error(names.join(","));
+    if (names.join(",") !== "hips.quaternion,Normalized_J_Bip_L_UpperArm.quaternion") throw new Error(names.join(","));
     if (clip.tracks[0].values.join(",") !== "1,2,3,4") throw new Error(clip.tracks[0].values.join(","));
     const vrm0 = { tracks: [{ name: "hips.quaternion", values: [1, 2, 3, 4] }] };
     prepareMotionClip(vrm0, "0");
     if (vrm0.tracks[0].values.join(",") !== "-1,2,-3,4") throw new Error(vrm0.tracks[0].values.join(","));
+    const lowerArm = { name: "Normalized_J_Bip_L_LowerArm" };
+    const hand = { name: "Normalized_J_Bip_L_Hand", position: { x: 1, y: 0, z: 0 } };
+    const fake = { humanoid: { getNormalizedBoneNode: function (name) {
+      if (name === "leftLowerArm") return lowerArm;
+      if (name === "leftHand") return hand;
+      return null;
+    } } };
+    const twist = { tracks: [{ name: "Normalized_J_Bip_L_LowerArm.quaternion", values: [0.70710678118, 0, 0, 0.70710678118] }] };
+    prepareMotionClip(twist, "1", fake);
+    const swung = twist.tracks[0].values;
+    if (Math.abs(swung[0]) > 1e-6 || Math.abs(swung[1]) > 1e-6 || Math.abs(swung[2]) > 1e-6 || Math.abs(swung[3] - 1) > 1e-6) {
+      throw new Error(swung.join(","));
+    }
     """
     completed = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr

@@ -483,6 +483,8 @@ def director_messages(
         f"You are the backstage Director for a live female vocal trio ({roster}). "
         "Keep the flow lively, continuous, and free of awkward pauses! "
         "Never ask the girls to rap (they do not rap—use witty spoken banter or melodic singing for roasts and hype). "
+        "Never cue a crafted prop. Hats and glasses already in storage can be [move]d. "
+        "A [craft] is allowed only when the user explicitly asked for a new prop. "
         "Output ONLY a single compact JSON object choosing the next beat—no prose, no markdown.\n"
         "Actions:\n"
         '- "speak" (default for conversation, jokes & roasts): {"action":"speak","speaker":"NAME","cue":"brief 3-8 word stage direction"}. '
@@ -511,7 +513,10 @@ def director_messages(
     if addressed_speaker and beats_since_user == 0:
         hints.append(f"User directly addressed: {addressed_speaker} (prefer waking {addressed_speaker})")
     if wardrobe:
-        hints.append("Singers can [move] or [craft] props and [travel] the backdrop")
+        hints.append(
+            "Singers may [move] props already in the wardrobe or storage, and [travel] the backdrop. "
+            "Do not cue a new [craft] unless the user's own words asked for a new prop."
+        )
 
     user = f"[Conversation]\n{conv}\n\n"
     if wardrobe:
@@ -538,7 +543,8 @@ def performer_speak_messages(
         sections.append("[Wardrobe]\n" + wardrobe)
     direction = f" ({cue})" if cue else ""
     sections.append(
-        f"Your turn on mic, {name}{direction}. Reply naturally in 1–2 short spoken sentences (do not rap)."
+        f"Your turn on mic, {name}{direction}. Reply naturally in 1–2 short spoken sentences (do not rap). "
+        "Do not [craft] a new prop unless the user explicitly asked for one. A stage cue is not a request to craft."
     )
     return [
         {"role": "system", "content": system},
@@ -564,7 +570,8 @@ def performer_interject_messages(
     reason = f" Direction: {cue}." if cue else ""
     sections.append(
         f'{victim} is mid-sentence saying: "{victim_opening}"\n'
-        f"Cut in right now as {interjector} with one punchy, natural interjection (1 short sentence).{reason}"
+        f"Cut in right now as {interjector} with one punchy, natural interjection (1 short sentence).{reason} "
+        "Do not [craft] a new prop unless the user explicitly asked for one. A stage cue is not a request to craft."
     )
     return [
         {"role": "system", "content": system},
@@ -1295,7 +1302,7 @@ class _DirectedCoordinator:
                 emotion = bar_emotions.get(bar_idx)
                 cum_beats = 0.0
                 cum_samples = 0
-                bar_token_strs: list[str] = []
+                planned_bar: list[tuple[Take, str]] = []
                 for syllable, note, beats in aligned:
                     cum_beats += beats
                     target_samples = max(
@@ -1317,10 +1324,17 @@ class _DirectedCoordinator:
                             ensemble=is_ensemble,
                         )
                         tok = f"{syllable}({note},{b_str})"
-                    bar_token_strs.append(tok)
-                    wav, spans = await asyncio.to_thread(
-                        _render_take_aligned, self.synthesize, take, agent.voice
+                    planned_bar.append((take, tok))
+
+                rendered_bar = await asyncio.gather(
+                    *(
+                        asyncio.to_thread(_render_take_aligned, self.synthesize, take, agent.voice)
+                        for take, _tok in planned_bar
                     )
+                )
+                bar_token_strs: list[str] = []
+                for (take, tok), (wav, spans) in zip(planned_bar, rendered_bar, strict=True):
+                    bar_token_strs.append(tok)
                     dur = wav_seconds(wav)
                     meta = build_clip_meta(take, dur, spans, note_token=tok, bar=bar_idx)
                     cue = MouthPlan(emotion, take.pitch, tuple(spans))
@@ -1333,7 +1347,8 @@ class _DirectedCoordinator:
                             bar=bar_idx,
                         )
                     )
-                if bar_idx == 1:
+                ready_bar_target = min(2, max(1, len(bar_templates))) if is_ensemble else 1
+                if bar_idx >= ready_bar_target:
                     first_ev.set()
                 raw_sing_tokens.append((bar_idx, " ".join(bar_token_strs)))
 

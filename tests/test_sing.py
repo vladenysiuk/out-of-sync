@@ -35,6 +35,10 @@ def test_note_hz_uses_equal_temperament():
     assert note_hz("A4") == pytest.approx(440.0)
     assert note_hz("C4") == pytest.approx(261.6256, rel=1e-4)
     assert note_hz("c#5") == note_hz("Db5")
+    assert note_hz("BB3") == pytest.approx(note_hz("Bb3"))
+    assert note_hz("Cb4") == pytest.approx(note_hz("B3"))
+    assert note_hz("E#4") == pytest.approx(note_hz("F4"))
+    assert note_hz("B♭3") == pytest.approx(note_hz("Bb3"))
 
 
 def test_spans_keep_speech_around_the_sung_line():
@@ -256,4 +260,52 @@ def test_speech_trims_dead_padding_and_sung_notes_hold_steady_pitch(monkeypatch:
     lo, hi = int(SAMPLE_RATE / 450), int(SAMPLE_RATE / 65)
     fb_hz = SAMPLE_RATE / (lo + int(np.argmax(corr_fb[lo:hi])))
     assert fb_hz == pytest.approx(note_hz("C4"), rel=0.06)
+
+
+def test_cori_closed_stop_cvc_syllables_sustain_clean_harmonic_pitch():
+    """Regression: Cori CVC words with stop/fricative edges ('back', 'Clap', 'shake', 'That') stay periodic and on-pitch."""
+    warmup_voices(["Cori"])
+    cases = [
+        ("back", "C4", 1.0),
+        ("Clap", "C4", 1.0),
+        ("shake", "A3", 1.0),
+        ("That", "Bb3", 1.0),
+        ("two", "E4", 2.0),
+    ]
+    win = int(0.036 * SAMPLE_RATE)
+    hop = int(0.012 * SAMPLE_RATE)
+    hann = np.hanning(win).astype(np.float32)
+    w_spec = np.fft.rfft(hann, n=2 * win)
+    w_corr = np.maximum(np.fft.irfft(w_spec * np.conj(w_spec), n=2 * win)[:win], 1e-4)
+    w_corr /= w_corr[0]
+
+    for word, note, beats in cases:
+        target_hz = note_hz(note)
+        dur = beats * BEAT_SECONDS
+        audio = synthesize_samples(
+            Take(word, pitch_ratio(target_hz), dur, style="sing", ensemble=False),
+            voice="Cori",
+        )
+        mid = audio[int(0.22 * audio.size) : int(0.78 * audio.size)]
+        lo_lag = int(SAMPLE_RATE / (target_hz * 1.45))
+        hi_lag = int(SAMPLE_RATE / (target_hz * 0.68))
+
+        frame_cents: list[float] = []
+        frame_corrs: list[float] = []
+        for st in range(0, mid.size - win, hop):
+            seg = mid[st : st + win]
+            if float(np.sqrt(np.mean(seg * seg))) < 0.025:
+                continue
+            sp = np.fft.rfft(seg * hann, n=2 * win)
+            corr = np.fft.irfft(sp * np.conj(sp), n=2 * win)[:win]
+            norm_corr = (corr / (corr[0] + 1e-9)) / w_corr
+            lag = lo_lag + int(np.argmax(norm_corr[lo_lag:hi_lag]))
+            frame_corrs.append(float(norm_corr[lag]))
+            frame_cents.append(1200.0 * np.log2((SAMPLE_RATE / lag) / target_hz))
+
+        assert len(frame_corrs) >= 8
+        assert float(np.mean(frame_corrs)) > 0.94
+        assert abs(float(np.median(frame_cents))) < 25.0
+        assert float(np.std(frame_cents)) < 25.0
+
 

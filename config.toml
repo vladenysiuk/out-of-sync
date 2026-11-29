@@ -1,5 +1,7 @@
-# Model id from the Cheaper Inference catalog.
-model = "gpt-6.2-sol"
+# Which API to call. "cheaper" reads API_CHEAPER_INFERENCE.
+# "openai" reads API_OPENAI. The other profile is tried once when the
+# first token does not arrive. Each profile keeps its own model ids.
+provider = "openai"
 max_tokens = 2048
 max_turns = 10
 
@@ -9,6 +11,14 @@ max_turns = 10
 
 # Which system prompt to use: a name from [system_prompts], or a path to a text file.
 system_prompt = "chat"
+
+[providers.cheaper]
+model = "gpt-6.2-sol"
+director_model = "gpt-6.2-sol"
+
+[providers.openai]
+model = "gpt-6.2-sol"
+director_model = "gpt-6.2-sol"
 
 [system_prompts]
 chat = "prompts/chat.txt"
@@ -23,7 +33,6 @@ mode = "channels"
 # Separate fast backstage Conductor model coordinates turns, cut-ins, and song lead sheets
 # so the singers focus purely on performing instead of passing backstage notes.
 director = true
-director_model = "gpt-6.2-sol"
 show_notes = true
 
 [stage]

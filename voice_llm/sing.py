@@ -28,7 +28,14 @@ from piper.download_voices import download_voice
 from piper.voice import ESPEAK_DATA_DIR, PiperVoice
 from scipy import signal
 
-from voice_llm.markup import TAG_RE, parse_rap, parse_sing
+from voice_llm.markup import (
+    NOTE_RE,
+    TAG_RE,
+    note_midi_and_name,
+    parse_rap,
+    parse_sing,
+    strip_broken_note_markup,
+)
 
 BPM = 108
 RAP_BPM = 100
@@ -73,13 +80,14 @@ Clip = TypeVar("Clip")
 
 _SPEECH_SYNTH_CONFIG = SynthesisConfig(length_scale=0.85, noise_scale=0.60, noise_w_scale=0.65)
 _RAP_SYNTH_CONFIG = SynthesisConfig(length_scale=0.78, noise_scale=0.55, noise_w_scale=0.60)
-_SING_SYNTH_CONFIG = SynthesisConfig(length_scale=1.0, noise_scale=0.55, noise_w_scale=0.50)
+_SING_SYNTH_CONFIG = SynthesisConfig(length_scale=1.22, noise_scale=0.38, noise_w_scale=0.0)
 _PROCLITIC_SING_WORDS = frozenset({"the", "to", "of", "for", "from", "in", "on", "at", "or", "as", "by"})
 _UNSTRESSED_SING_WORDS = frozenset(
     {"a", "an", "the", "to", "of", "in", "on", "at", "for", "and", "or", "by", "as"}
 )
 _VOWEL_HEADS = frozenset("aɑæʌɒɐeɛəɜiɪoɔuʊyœø")
 _OFFGLIDE_HEADS = frozenset("ɪʊ")
+_UNVOICED_CONSONANT_HEADS = frozenset("ptkfsʃθhʧ")
 _STRESS_TOKENS = frozenset({"ˈ", "ˌ", "'"})
 _LENGTH_TOKENS = frozenset({"ː", "ˑ"})
 _VOICE_CACHE: dict[str, PiperVoice] = {}
@@ -211,12 +219,8 @@ def _compact_viseme_spans(
 
 
 def note_hz(name: str) -> float:
-    """Return the frequency of a note name such as ``C4`` or ``Eb3``."""
-    match = NOTE_NAME.fullmatch(name.upper())
-    if not match:
-        raise ValueError(f"unknown note {name}")
-    letter, accidental, octave = match.group(1), match.group(2), int(match.group(3))
-    midi = (octave + 1) * 12 + STEPS[letter + accidental]
+    """Return the frequency of a note name such as ``C4``, ``Bb3``, ``BB3``, or ``Cb4``."""
+    midi, _canon = note_midi_and_name(name)
     return 440.0 * (2 ** ((midi - 69) / 12))
 
 
@@ -230,22 +234,53 @@ def target_seconds(beats: float) -> float:
     return beats * BEAT_SECONDS
 
 
+def _append_plain_or_naked_sing(pieces: list[tuple[str, str]], text: str) -> None:
+    cleaned = _plain(text)
+    if not cleaned:
+        return
+    matches = list(NOTE_RE.finditer(cleaned))
+    if not matches:
+        sanitized = strip_broken_note_markup(cleaned)
+        if sanitized:
+            pieces.append(("speech", sanitized))
+        return
+    cursor = 0
+    idx = 0
+    while idx < len(matches):
+        m = matches[idx]
+        before = strip_broken_note_markup(cleaned[cursor : m.start()])
+        if before:
+            pieces.append(("speech", before))
+        run = [m.group(0)]
+        run_end = m.end()
+        while idx + 1 < len(matches):
+            gap = cleaned[run_end : matches[idx + 1].start()]
+            if all(ch.isspace() or ch in "|,.;:!?/—–" for ch in gap):
+                idx += 1
+                run.append(matches[idx].group(0))
+                run_end = matches[idx].end()
+            else:
+                break
+        pieces.append(("sing", " ".join(run)))
+        cursor = run_end
+        idx += 1
+    tail = strip_broken_note_markup(cleaned[cursor:])
+    if tail:
+        pieces.append(("speech", tail))
+
+
 def spans(text: str) -> list[tuple[str, str]]:
     """Split markup into ``("speech", line)``, ``("rap", body)``, and ``("sing", body)`` spans."""
     pieces: list[tuple[str, str]] = []
     cursor = 0
     for match in BLOCK_RE.finditer(text):
-        spoken = _plain(text[cursor : match.start()])
-        if spoken:
-            pieces.append(("speech", spoken))
+        _append_plain_or_naked_sing(pieces, text[cursor : match.start()])
         kind = match.group(1).lower()
         body = match.group(2).strip()
         if body:
             pieces.append((kind, body))
         cursor = match.end()
-    tail = _plain(text[cursor:])
-    if tail:
-        pieces.append(("speech", tail))
+    _append_plain_or_naked_sing(pieces, text[cursor:])
     return pieces
 
 
@@ -327,7 +362,7 @@ def _first_peak_lag(norm_corr: np.ndarray, lo: int, hi: int) -> tuple[int, float
         idx = lo + int(np.argmax(sub))
         return idx, float(norm_corr[idx])
     best_val = float(np.max(sub))
-    thresh = max(0.50, 0.72 * best_val)
+    thresh = max(0.55, 0.84 * best_val)
     peaks = (
         np.where((sub[1:-1] >= sub[:-2]) & (sub[1:-1] >= sub[2:]) & (sub[1:-1] >= thresh))[0] + 1
     )
@@ -336,6 +371,19 @@ def _first_peak_lag(norm_corr: np.ndarray, lo: int, hi: int) -> tuple[int, float
         return idx, float(norm_corr[idx])
     idx = lo + int(np.argmax(sub))
     return idx, float(norm_corr[idx])
+
+
+def _parabolic_lag(norm_corr: np.ndarray, lag: int) -> float:
+    """Refine integer autocorrelation ``lag`` via 3-point parabolic interpolation."""
+    if 1 <= lag < norm_corr.size - 1:
+        y0 = float(norm_corr[lag - 1])
+        y1 = float(norm_corr[lag])
+        y2 = float(norm_corr[lag + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-9:
+            delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+            return lag + delta
+    return float(lag)
 
 
 def _window_norm_autocorr(win: int) -> tuple[np.ndarray, np.ndarray]:
@@ -520,7 +568,9 @@ def warmup_voices(voices: Iterable[str] = (VOICE,)) -> None:
 
 
 def _normalize_sing_text(text: str) -> str:
-    cleaned = text.strip()
+    cleaned = TAG_RE.sub("", text)
+    cleaned = strip_broken_note_markup(cleaned)
+    cleaned = cleaned.strip(" \t\r\n,.;:!?\"'“”‘’()[]|")
     if cleaned.lower() != "i" and any(ch.isalpha() for ch in cleaned):
         return cleaned.lower()
     return cleaned
@@ -759,9 +809,10 @@ def _pitch_marks(
     """Locate low-pass glottal epochs with window-normalized F0 tracking."""
     hop = max(1, int(0.008 * sample_rate))
     win = max(64, int(0.036 * sample_rate))
+    lp_hz = float(np.clip(fallback_f0 * 1.85, 240.0, 420.0))
     sos = signal.butter(
         4,
-        min(580.0, 0.45 * sample_rate) / (0.5 * sample_rate),
+        min(lp_hz, 0.45 * sample_rate) / (0.5 * sample_rate),
         btype="low",
         output="sos",
     )
@@ -770,16 +821,21 @@ def _pitch_marks(
     n_frames = max(1, (lp.size - win) // hop + 1)
     f0_frames = np.zeros(n_frames, dtype=np.float32)
     voiced = np.zeros(n_frames, dtype=bool)
-    lo = max(1, int(sample_rate / max(fallback_f0 * 2.25, 280.0)))
-    hi = min(win - 2, int(sample_rate / max(fallback_f0 * 0.56, 65.0)))
+    lo = max(1, int(sample_rate / max(fallback_f0 * 1.72, 245.0)))
+    hi = min(win - 2, int(sample_rate / max(fallback_f0 * 0.60, 68.0)))
     hann, w_corr = _window_norm_autocorr(win)
     peak_rms = float(np.sqrt(np.mean(lp * lp) + 1e-9))
 
     for idx in range(n_frames):
+        raw_seg = audio[idx * hop : idx * hop + win]
+        if raw_seg.size > 2:
+            zcr = float(np.mean(np.abs(np.diff(np.signbit(raw_seg)))))
+            if zcr > 0.16:
+                continue
         seg = lp[idx * hop : idx * hop + win]
         if seg.size < win:
             seg = np.pad(seg, (0, win - seg.size))
-        if float(np.sqrt(np.mean(seg * seg))) < peak_rms * 0.12:
+        if float(np.sqrt(np.mean(seg * seg))) < peak_rms * 0.14:
             continue
         spec = np.fft.rfft(seg * hann, n=2 * win)
         corr = np.fft.irfft(spec * np.conj(spec), n=2 * win)[:win]
@@ -787,13 +843,16 @@ def _pitch_marks(
             continue
         norm_corr = (corr / corr[0]) / w_corr
         lag, strength = _first_peak_lag(norm_corr, lo, hi)
-        if strength >= 0.50:
+        if strength >= 0.55:
             voiced[idx] = True
-            f0_frames[idx] = sample_rate / lag
+            f0_frames[idx] = sample_rate / max(1.0, _parabolic_lag(norm_corr, lag))
 
     v_indices = np.flatnonzero(voiced)
     if v_indices.size >= 3:
-        raw_v = f0_frames[v_indices]
+        raw_v = f0_frames[v_indices].copy()
+        med_raw = float(np.median(raw_v))
+        raw_v = np.where(raw_v > med_raw * 1.62, raw_v * 0.5, raw_v)
+        raw_v = np.where(raw_v < med_raw * 0.60, raw_v * 2.0, raw_v)
         smoothed_v = signal.medfilt(raw_v, kernel_size=3).astype(np.float32)
         f0_frames[v_indices] = smoothed_v
 
@@ -809,8 +868,8 @@ def _pitch_marks(
         local_f0 = float(f0_frames[frame_idx]) if is_voiced else med_f0
         period = max(20, int(round(sample_rate / local_f0)))
         if is_voiced:
-            s_lo = max(0, pos - int(0.35 * period))
-            s_hi = min(lp.size, pos + int(0.45 * period))
+            s_lo = max(0, pos - int(0.40 * period))
+            s_hi = min(lp.size, pos + int(0.40 * period))
             if s_hi > s_lo:
                 snapped = s_lo + int(np.argmax(lp[s_lo:s_hi]))
                 if not marks or snapped > marks[-1] + period // 2:
@@ -991,21 +1050,18 @@ def _flatten_pitch_contour(
     if n < 128:
         return audio, base_f0, np.ones(n, dtype=np.float32)
 
-    marks, is_voiced, local_f0, _med_f0 = _pitch_marks(audio, sample_rate, base_f0)
+    marks, is_voiced, local_f0, med_f0 = _pitch_marks(audio, sample_rate, base_f0)
     voiced_idx = np.flatnonzero(is_voiced)
     if marks.size < 3 or voiced_idx.size < 3:
         return audio, base_f0, np.ones(n, dtype=np.float32)
 
     v_f0 = local_f0[voiced_idx]
-    upper_q = float(np.percentile(v_f0, 75))
-    steady_v = v_f0[v_f0 >= upper_q * 0.78]
-    ref_f0 = float(np.median(steady_v if steady_v.size >= 3 else v_f0))
-    ref_f0 = float(np.clip(ref_f0, base_f0 * 0.65, base_f0 * 1.85))
+    inliers = v_f0[(v_f0 >= med_f0 * 0.80) & (v_f0 <= med_f0 * 1.28)]
+    ref_f0 = float(np.median(inliers if inliers.size >= 3 else v_f0))
+    ref_f0 = float(np.clip(ref_f0, base_f0 * 0.72, base_f0 * 1.50))
 
     psola = np.zeros(n, dtype=np.float32)
     weight_sum = np.zeros(n, dtype=np.float32)
-    first_voiced_pos = float(marks[int(voiced_idx[0])])
-    scoop_samples = 0.036 * sample_rate
     default_p = max(20, int(round(sample_rate / ref_f0)))
 
     out_pos = float(marks[0])
@@ -1019,28 +1075,29 @@ def _flatten_pitch_contour(
         p_ana = max(20, int(round(0.5 * (p_left + p_right))))
 
         if voiced_mark:
-            scoop_cents = 0.0
-            if out_pos >= first_voiced_pos and scoop_samples > 1.0:
-                prog = (out_pos - first_voiced_pos) / scoop_samples
-                if prog < 1.0:
-                    scoop_cents = -30.0 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            micro = (float(local_f0[k]) / max(ref_f0, 50.0)) ** 0.04
-            inst_hz = ref_f0 * (2.0 ** (scoop_cents / 1200.0)) * micro
-            p_syn = max(20, int(round(sample_rate / inst_hz)))
+            micro = (float(local_f0[k]) / max(ref_f0, 50.0)) ** 0.03
+            inst_hz = ref_f0 * micro
+            p_syn_f = max(20.0, sample_rate / inst_hz)
         else:
-            p_syn = p_ana
+            p_syn_f = float(p_ana)
 
-        half = max(p_ana, p_syn) if voiced_mark else p_ana
+        p_syn_int = int(round(p_syn_f))
+        half = p_syn_int if (voiced_mark and p_syn_int < p_ana) else (max(p_ana, p_syn_int) if voiced_mark else p_ana)
         s0 = center - half
-        d0 = int(round(out_pos)) - half
+        d_floor = int(math.floor(out_pos))
+        frac = float(out_pos - d_floor)
+        d0 = d_floor - half
         v_lo = max(0, -s0, -d0)
-        v_hi = min(2 * half, n - s0, n - d0)
+        v_hi = min(2 * half, n - s0, n - d0 - 1)
         if v_hi > v_lo:
             win = np.hanning(2 * half).astype(np.float32)[v_lo:v_hi]
-            psola[d0 + v_lo : d0 + v_hi] += audio[s0 + v_lo : s0 + v_hi] * win
-            weight_sum[d0 + v_lo : d0 + v_hi] += win
+            grain = audio[s0 + v_lo : s0 + v_hi] * win
+            psola[d0 + v_lo : d0 + v_hi] += grain * (1.0 - frac)
+            psola[d0 + v_lo + 1 : d0 + v_hi + 1] += grain * frac
+            weight_sum[d0 + v_lo : d0 + v_hi] += win * (1.0 - frac)
+            weight_sum[d0 + v_lo + 1 : d0 + v_hi + 1] += win * frac
 
-        out_pos += p_syn
+        out_pos += p_syn_f
 
     mask = weight_sum > 1e-3
     psola[mask] /= np.maximum(weight_sum[mask], 0.35)
@@ -1112,6 +1169,7 @@ def _vowel_spans_from_alignments(
     while idx < n_tok:
         tok, lo, hi = spans_44k[idx]
         stress_weight = 0.85
+        prev_idx = idx - 1
         start_lo = lo
         if tok in _STRESS_TOKENS and idx + 1 < n_tok and _is_vowel_token(spans_44k[idx + 1][0]):
             stress_weight = 1.55 if tok == "ˈ" else 1.15
@@ -1120,6 +1178,15 @@ def _vowel_spans_from_alignments(
         elif not _is_vowel_token(tok):
             idx += 1
             continue
+
+        # Piper VITS sums each phoneme with its trailing '_' PAD, so vowel onset often sits inside
+        # the preceding consonant's trailing PAD while the vowel's own trailing PAD holds stop closure.
+        if prev_idx >= 0:
+            prev_ph, prev_lo, prev_hi = spans_44k[prev_idx]
+            prev_head = prev_ph.strip()[0] if prev_ph.strip() else ""
+            if prev_ph not in ("^", "$", " ", ",") and not _is_vowel_token(prev_ph):
+                keep_frac = 0.55 if prev_head in _UNVOICED_CONSONANT_HEADS else 0.35
+                start_lo = prev_lo + int((prev_hi - prev_lo) * keep_frac)
 
         primary_head = tok.strip()[0]
         end_hi = hi
@@ -1189,8 +1256,10 @@ def _refine_vowel_core(
     lo: int,
     hi: int,
     sample_rate: int,
+    *,
+    voiced_gate: np.ndarray | None = None,
 ) -> tuple[int, int]:
-    """Trim quiet stop-closure tails off ``audio[lo:hi]`` so only the active vowel sustains."""
+    """Isolate the steady voiced harmonic vowel nucleus and trim unvoiced bursts or stop closures."""
     if hi - lo < int(0.024 * sample_rate):
         return lo, hi
     win = max(16, int(0.007 * sample_rate))
@@ -1198,17 +1267,55 @@ def _refine_vowel_core(
     env = np.sqrt(
         np.convolve(seg * seg, np.full(win, 1.0 / win, dtype=np.float32), mode="same")
     )
+    if voiced_gate is not None and voiced_gate.size == audio.size:
+        env = env * (np.clip(voiced_gate[lo:hi], 0.0, 1.0) ** 2)
+    if seg.size > 4:
+        signs = np.abs(np.diff(np.signbit(seg))).astype(np.float32)
+        signs = np.pad(signs, (0, 1))
+        zcr = np.convolve(signs, np.full(win, 1.0 / win, dtype=np.float32), mode="same")
+        env = env * np.clip((0.15 - zcr) / 0.07, 0.0, 1.0)
+
     peak = float(np.max(env))
     if peak < 1e-5:
         return lo, hi
-    active = np.flatnonzero(env >= peak * 0.34)
-    if active.size < int(0.020 * sample_rate):
+    mask = env >= peak * 0.38
+    padded = np.concatenate(([False], mask, [False]))
+    starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+    ends = np.flatnonzero(~padded[1:] & padded[:-1])
+    if starts.size == 0:
         return lo, hi
-    r_lo = lo + int(active[0])
-    r_hi = lo + int(active[-1]) + 1
+    best_i = int(np.argmax(ends - starts))
+    r_lo = lo + int(starts[best_i])
+    r_hi = lo + int(ends[best_i])
+    edge = int(0.004 * sample_rate)
+    if (r_hi - r_lo) > int(0.044 * sample_rate) + 2 * edge:
+        r_lo += edge
+        r_hi -= edge
     if r_hi - r_lo < int(0.020 * sample_rate):
         return lo, hi
     return r_lo, r_hi
+
+
+def _estimate_vowel_f0(vowel_seg: np.ndarray, sample_rate: int, hint_f0: float) -> float:
+    """Measure sub-Hz fundamental of a flattened vowel slice via vectorized harmonic sieve."""
+    if vowel_seg.size < int(0.018 * sample_rate):
+        return hint_f0
+    n_fft = 65536
+    sp = np.abs(np.fft.rfft(vowel_seg * np.hanning(vowel_seg.size), n=n_fft))
+    df = sample_rate / float(n_fft)
+    lo_hz = max(65.0, hint_f0 * 0.78)
+    hi_hz = min(520.0, hint_f0 * 1.28)
+    if hi_hz <= lo_hz + 1.0:
+        return hint_f0
+    cands = np.linspace(lo_hz, hi_hz, 256, dtype=np.float64)
+    scores = np.zeros_like(cands)
+    max_bin = sp.size - 1
+    for k in range(1, 6):
+        bins = np.clip(np.rint((cands * k) / df).astype(np.int32), 1, max_bin - 1)
+        pk = np.maximum(sp[bins - 1], np.maximum(sp[bins], sp[bins + 1]))
+        scores += (pk * pk) / (k**0.45)
+    best = int(np.argmax(scores))
+    return float(cands[best]) if float(scores[best]) > 1e-12 else hint_f0
 
 
 def _phase_locked_presustain(
@@ -1320,7 +1427,7 @@ def _sing_stretch_word(
     for lo, hi, weight in vowel_spans:
         lo_c = max(0, min(n_in, int(lo)))
         hi_c = max(lo_c, min(n_in, int(hi)))
-        lo_c, hi_c = _refine_vowel_core(flattened, lo_c, hi_c, sample_rate)
+        lo_c, hi_c = _refine_vowel_core(flattened, lo_c, hi_c, sample_rate, voiced_gate=v_gate)
         if hi_c - lo_c < min_span:
             continue
         if usable and lo_c - usable[-1][1] < min_gap:
@@ -1332,7 +1439,7 @@ def _sing_stretch_word(
     if not usable:
         fallback_spans = _acoustic_vowel_spans(flattened, sample_rate, ref_f0)
         for lo, hi, weight in fallback_spans:
-            lo_r, hi_r = _refine_vowel_core(flattened, lo, hi, sample_rate)
+            lo_r, hi_r = _refine_vowel_core(flattened, lo, hi, sample_rate, voiced_gate=v_gate)
             if hi_r - lo_r >= min_span:
                 usable.append((lo_r, hi_r, weight))
 
@@ -1403,21 +1510,28 @@ def _sing_stretch_word(
         need_len = ext_d1 - ext_d0
 
         if is_vowel and need_len != (ext_s1 - ext_s0):
+            seg_f0 = _estimate_vowel_f0(flattened[s0:s1], sample_rate, ref_f0)
+            seg_pitch_scale = float(np.clip(target_hz / max(seg_f0, 45.0), 0.4, 2.8))
             raw_v = flattened[ext_s0:ext_s1]
-            if need_len > int(raw_v.size * 4.5):
-                raw_v = _phase_locked_presustain(
-                    raw_v,
+            if need_len > int(raw_v.size * 3.8):
+                pad_total = pad_l + pad_r
+                core_target = max(s1 - s0, int(math.ceil(need_len / 3.5)) - pad_total)
+                core_sustained = _phase_locked_presustain(
+                    flattened[s0:s1],
                     sample_rate,
-                    max(raw_v.size, int(math.ceil(need_len / 3.8))),
-                    ref_f0,
+                    core_target,
+                    seg_f0,
+                )
+                raw_v = np.concatenate(
+                    (flattened[ext_s0:s0], core_sustained, flattened[s1:ext_s1])
                 )
             chunk_out = _stretch_segment(
                 raw_v,
                 sample_rate,
                 need_len,
-                pitch_scale=pitch_scale,
+                pitch_scale=seg_pitch_scale,
                 target_hz=target_hz,
-                fallback_f0=ref_f0,
+                fallback_f0=seg_f0,
             )
         else:
             chunk_in = consonant_track[ext_s0:ext_s1]
@@ -1504,14 +1618,15 @@ def _apply_sing_vibrato(
     audio: np.ndarray,
     sample_rate: int,
     *,
+    voiced_mask: np.ndarray | None = None,
     rate_hz: float = 5.2,
-    depth_cents: float = 20.0,
-    delay_sec: float = 0.14,
-    ramp_sec: float = 0.16,
+    depth_cents: float = 16.0,
+    delay_sec: float = 0.08,
+    ramp_sec: float = 0.14,
 ) -> np.ndarray:
     """Apply subtle delayed singing vibrato via zero-drift fractional-delay interpolation."""
     n = audio.size
-    if n < int(0.36 * sample_rate):
+    if n < int(0.24 * sample_rate):
         return audio
     idx = np.arange(n, dtype=np.float64)
     t = idx / float(sample_rate)
@@ -1529,6 +1644,9 @@ def _apply_sing_vibrato(
     if np.any(tail_mask):
         tail_prog = np.clip((total_sec - t[tail_mask]) / tail_sec, 0.0, 1.0)
         env[tail_mask] *= 0.5 * (1.0 - np.cos(np.pi * tail_prog))
+
+    if voiced_mask is not None and voiced_mask.size == n:
+        env *= np.clip(voiced_mask, 0.0, 1.0)
 
     cents = depth_cents * env * np.sin(2.0 * np.pi * rate_hz * (t - delay_sec))
     ratio = 2.0 ** (cents / 1200.0)
@@ -1551,7 +1669,10 @@ def _speech_pause_seconds(text: str) -> float:
 
 
 def _synthesize_speech(text: str, voice: str) -> tuple[np.ndarray, list[VisemeSpan]]:
-    raw, sr, alignments = _raw_tts(text, voice, syn_config=_SPEECH_SYNTH_CONFIG)
+    clean_text = strip_broken_note_markup(text)
+    if not clean_text:
+        return np.zeros(int(0.05 * SAMPLE_RATE), dtype=np.float32), []
+    raw, sr, alignments = _raw_tts(clean_text, voice, syn_config=_SPEECH_SYNTH_CONFIG)
     trim_start, trim_end = _active_bounds(raw, sr, pad_sec=0.024)
     trimmed = raw[trim_start:trim_end]
     if trimmed.size == 0:
@@ -1580,7 +1701,11 @@ def _synthesize_speech(text: str, voice: str) -> tuple[np.ndarray, list[VisemeSp
 
 def _synthesize_rap(text: str, voice: str, explicit_seconds: float | None) -> tuple[np.ndarray, list[VisemeSpan]]:
     """Render a rhythmic rap bar or beat token in the speaker's natural speaking register."""
-    raw, sr, alignments = _raw_tts(text, voice, syn_config=_RAP_SYNTH_CONFIG)
+    clean_text = strip_broken_note_markup(text)
+    if not clean_text:
+        dur = explicit_seconds if explicit_seconds is not None else 0.25
+        return np.zeros(max(256, int(round(dur * SAMPLE_RATE))), dtype=np.float32), []
+    raw, sr, alignments = _raw_tts(clean_text, voice, syn_config=_RAP_SYNTH_CONFIG)
     trim_start, trim_end = _active_bounds(raw, sr, pad_sec=0.010)
     trimmed = raw[trim_start:trim_end]
     if trimmed.size == 0:
@@ -1701,7 +1826,32 @@ def _synthesize_sing(
     else:
         out = out.copy()
 
-    out = _apply_sing_vibrato(out, SAMPLE_RATE)
+    if voiced_gate.size > 1 and dst_knots.size >= 2 and src_knots.size == dst_knots.size:
+        src_for_dst = np.interp(np.arange(out.size, dtype=np.float64), dst_knots, src_knots)
+        out_v_gate = np.interp(
+            src_for_dst,
+            np.arange(voiced_gate.size, dtype=np.float64),
+            voiced_gate.astype(np.float64),
+        ).astype(np.float32)
+    else:
+        out_v_gate = np.ones(out.size, dtype=np.float32)
+
+    # Slight deterministic vibrato-rate spread per voice prevents locked harmonic phase-ringing in choir chords.
+    vib_rate = 5.05 + 0.22 * (sum(ord(ch) for ch in voice) % 3)
+    out = _apply_sing_vibrato(
+        out,
+        SAMPLE_RATE,
+        voiced_mask=out_v_gate,
+        rate_hz=vib_rate,
+        depth_cents=15.0,
+        delay_sec=0.10,
+    )
+
+    # Gently roll off Piper HiFi-GAN's >7 kHz harmonic buzz on sustained voiced vowels while keeping crisp consonants.
+    if out.size > 64:
+        sos_warm = signal.butter(2, 7000.0 / (0.5 * SAMPLE_RATE), btype="low", output="sos")
+        warm_v = signal.sosfiltfilt(sos_warm, out).astype(np.float32)
+        out = (out_v_gate * warm_v + (1.0 - out_v_gate) * out).astype(np.float32)
 
     alpha = "".join(ch for ch in text.lower() if ch.isalpha())
     is_short_unstressed = alpha in _UNSTRESSED_SING_WORDS and seconds <= 0.42

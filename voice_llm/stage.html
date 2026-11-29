@@ -264,6 +264,7 @@
     const backdropLook = new THREE.Vector3();
     let backdropUrl = "";
     const textureLoader = new THREE.TextureLoader();
+    const placeTextures = new Map();
 
     function fitBackdrop() {
       if (!backdrop.visible) return;
@@ -281,6 +282,22 @@
       backdrop.scale.set(planeW * 1.02, planeH * 1.02, 1);
     }
 
+    function ensurePlaceTexture(url) {
+      if (!url) return Promise.resolve(null);
+      const cached = placeTextures.get(url);
+      if (cached) return cached;
+      const pending = new Promise(function (resolve) {
+        textureLoader.load(url, function (texture) {
+          texture.colorSpace = THREE.SRGBColorSpace;
+          resolve(texture);
+        }, undefined, function () {
+          resolve(null);
+        });
+      });
+      placeTextures.set(url, pending);
+      return pending;
+    }
+
     function syncPlace(snapshot) {
       const place = (snapshot && snapshot.place) || {};
       const url = place.url || "";
@@ -289,22 +306,13 @@
         return;
       }
       backdropUrl = url;
-      const previous = backdrop.material.map;
-      backdrop.material.map = null;
-      backdrop.material.needsUpdate = true;
-      if (previous) previous.dispose();
       if (!url) {
         backdrop.visible = false;
         renderer.setClearColor(0x14161c, 1);
         return;
       }
-      textureLoader.load(url, function (texture) {
-        if (backdropUrl !== url) {
-          texture.dispose();
-          return;
-        }
-        texture.colorSpace = THREE.SRGBColorSpace;
-        if (backdrop.material.map) backdrop.material.map.dispose();
+      ensurePlaceTexture(url).then(function (texture) {
+        if (backdropUrl !== url || !texture) return;
         backdrop.material.map = texture;
         backdrop.material.needsUpdate = true;
         backdrop.visible = true;
@@ -753,11 +761,11 @@
     const PROP_FIT = {
       glasses: { kind: "eyewear", width: 1.05, yOffset: 0, rotationY: 0 },
       sunglasses: { kind: "eyewear", width: 1.05, yOffset: 0, rotationY: 0 },
-      beanie: { kind: "hat", width: 1.18, sink: 0.10, tiltX: -0.06 },
-      hat: { kind: "hat", width: 1.95, sink: 0.10, tiltX: -0.08 },
-      wizard_hat: { kind: "hat", width: 2.35, sink: 0.12, tiltX: -0.10 },
-      top_hat: { kind: "hat", width: 1.55, sink: 0.10, tiltX: -0.10 },
-      beret: { kind: "hat", width: 1.35, sink: 0.08, tiltX: -0.12, tiltZ: 0.18 },
+      beanie: { kind: "hat", width: 1.18, sink: 0.12, tiltX: -0.04 },
+      hat: { kind: "hat", width: 1.78, sink: 0.14, tiltX: 0.04 },
+      wizard_hat: { kind: "hat", width: 2.25, sink: 0.14, tiltX: 0.02 },
+      top_hat: { kind: "hat", width: 1.65, sink: 0.10, tiltX: 0.02 },
+      beret: { kind: "hat", width: 1.35, sink: 0.10, tiltX: -0.04, tiltZ: 0.18 },
     };
     const propTemplates = new Map();
 
@@ -766,12 +774,73 @@
       return models[prop] || "";
     }
 
+    function stripHatBottomCap(root) {
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(root);
+      if (box.isEmpty()) return;
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      const halfX = size.x * 0.5;
+      const halfZ = size.z * 0.5;
+      if (halfX < 1e-4 || halfZ < 1e-4 || size.y < 1e-4) return;
+      const maxCapY = box.min.y + size.y * 0.15;
+      const p0 = new THREE.Vector3();
+      const p1 = new THREE.Vector3();
+      const p2 = new THREE.Vector3();
+      const e1 = new THREE.Vector3();
+      const e2 = new THREE.Vector3();
+      const fn = new THREE.Vector3();
+      root.traverse(function (child) {
+        if (!child.isMesh || !child.geometry) return;
+        const geom = child.geometry;
+        const pos = geom.attributes && geom.attributes.position;
+        if (!pos || pos.count < 3) return;
+        const index = geom.index;
+        const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+        const kept = [];
+        let removed = 0;
+        for (let t = 0; t < triCount; t += 1) {
+          const i0 = index ? index.getX(t * 3) : t * 3;
+          const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+          const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+          p0.fromBufferAttribute(pos, i0).applyMatrix4(child.matrixWorld);
+          p1.fromBufferAttribute(pos, i1).applyMatrix4(child.matrixWorld);
+          p2.fromBufferAttribute(pos, i2).applyMatrix4(child.matrixWorld);
+          const ymax = Math.max(p0.y, p1.y, p2.y);
+          if (ymax < maxCapY) {
+            e1.subVectors(p1, p0);
+            e2.subVectors(p2, p0);
+            fn.crossVectors(e1, e2);
+            const len = fn.length();
+            if (len > 1e-12 && fn.y / len < -0.75) {
+              const cx = (p0.x + p1.x + p2.x) / 3;
+              const cz = (p0.z + p1.z + p2.z) / 3;
+              const er = Math.hypot((cx - center.x) / halfX, (cz - center.z) / halfZ);
+              if (er < 0.48) {
+                removed += 1;
+                continue;
+              }
+            }
+          }
+          kept.push(i0, i1, i2);
+        }
+        if (removed > 0 && kept.length > 0) {
+          geom.setIndex(kept);
+          geom.computeBoundingBox();
+          geom.computeBoundingSphere();
+        }
+      });
+    }
+
     function normalizePropTemplate(root, fit) {
       const wrapper = new THREE.Group();
       wrapper.name = "propTemplate";
       const pivot = new THREE.Group();
       wrapper.add(pivot);
       if (fit.rotationY) root.rotation.y = fit.rotationY;
+      if (fit.kind === "hat") stripHatBottomCap(root);
       pivot.add(root);
       pivot.updateMatrixWorld(true);
       const size = new THREE.Vector3();
@@ -812,8 +881,15 @@
       return pending;
     }
 
+    function warmCatalog(snapshot) {
+      ((snapshot && snapshot.places) || []).forEach(function (place) {
+        if (place.url) ensurePlaceTexture(place.url);
+      });
+      Object.keys((snapshot && snapshot.prop_models) || {}).forEach(ensurePropTemplate);
+    }
+
     function placeFittedProp(object, prop, sockets, hairLift) {
-      const fit = PROP_FIT[prop] || { kind: "hat", width: 1.2, sink: 0.1, tiltX: -0.1 };
+      const fit = PROP_FIT[prop] || { kind: "hat", width: 1.2, sink: 0.1, tiltX: 0 };
       if (fit.kind === "eyewear") {
         const bridge = sockets.nose_bridge || [0, 0, 0];
         object.position.set(bridge[0], bridge[1] + (fit.yOffset || 0), bridge[2] + 0.03);
@@ -821,7 +897,7 @@
       } else {
         const crown = sockets.crown || [0, 0.55, -0.32];
         object.position.set(crown[0], crown[1] + (hairLift || 0), crown[2]);
-        object.rotation.set(fit.tiltX == null ? -0.1 : fit.tiltX, 0, fit.tiltZ || 0);
+        object.rotation.set(fit.tiltX == null ? 0 : fit.tiltX, 0, fit.tiltZ || 0);
       }
       object.traverse(function (child) {
         if (child !== object) child.renderOrder = 1;
@@ -883,7 +959,7 @@
       if (spec.category === "hat") {
         const crown = sockets.crown || [0, 0.55, -0.32];
         object.position.set(crown[0], crown[1] + (hairLift || 0), crown[2]);
-        object.rotation.set(-0.10, 0, 0);
+        object.rotation.set(0, 0, 0);
       } else {
         const bridge = sockets.nose_bridge || [0, 0, 0];
         object.position.set(bridge[0], bridge[1], (bridge[2] || 0) + 0.03);
@@ -981,17 +1057,72 @@
     ];
     const vrmaLoads = new Map();
 
-    function prepareMotionClip(clip, metaVersion) {
+    function prepareMotionClip(clip, metaVersion, vrm) {
+      const armAxes = {};
+      const humanoid = vrm && vrm.humanoid;
+      const armPairs = [
+        ["leftUpperArm", "leftLowerArm"],
+        ["rightUpperArm", "rightLowerArm"],
+        ["leftLowerArm", "leftHand"],
+        ["rightLowerArm", "rightHand"],
+      ];
+      if (humanoid && humanoid.getNormalizedBoneNode) {
+        for (let pairIndex = 0; pairIndex < armPairs.length; pairIndex += 1) {
+          const boneNode = humanoid.getNormalizedBoneNode(armPairs[pairIndex][0]);
+          const childNode = humanoid.getNormalizedBoneNode(armPairs[pairIndex][1]);
+          if (!boneNode || !childNode || !childNode.position) continue;
+          const axisX = childNode.position.x;
+          const axisY = childNode.position.y;
+          const axisZ = childNode.position.z;
+          const axisLength = Math.hypot(axisX, axisY, axisZ);
+          if (axisLength < 1e-5) continue;
+          armAxes[boneNode.name + ".quaternion"] = [axisX / axisLength, axisY / axisLength, axisZ / axisLength];
+        }
+      }
       const tracks = [];
       const source = clip.tracks || [];
       for (let index = 0; index < source.length; index += 1) {
         const track = source[index];
         const name = track.name || "";
-        if (/lookAt/i.test(name)) continue;
+        if (/lookAt|thumb|index|middle|ring|little|hand/i.test(name)) continue;
         if (!name.endsWith(".quaternion")) continue;
         if (metaVersion === "0" && track.values) {
           const values = track.values;
           for (let cursor = 0; cursor < values.length; cursor += 2) values[cursor] = -values[cursor];
+        }
+        // These clips roll the forearm around its length, which turns the wrist inside out.
+        const axis = armAxes[name];
+        if (axis && track.values) {
+          const values = track.values;
+          for (let cursor = 0; cursor < values.length; cursor += 4) {
+            const x = values[cursor];
+            const y = values[cursor + 1];
+            const z = values[cursor + 2];
+            const w = values[cursor + 3];
+            const dot = x * axis[0] + y * axis[1] + z * axis[2];
+            let twistX = axis[0] * dot;
+            let twistY = axis[1] * dot;
+            let twistZ = axis[2] * dot;
+            let twistW = w;
+            const twistLength = Math.hypot(twistX, twistY, twistZ, twistW);
+            if (twistLength < 1e-8) continue;
+            twistX /= twistLength;
+            twistY /= twistLength;
+            twistZ /= twistLength;
+            twistW /= twistLength;
+            const inverseX = -twistX;
+            const inverseY = -twistY;
+            const inverseZ = -twistZ;
+            const swingX = x * twistW + w * inverseX + y * inverseZ - z * inverseY;
+            const swingY = y * twistW + w * inverseY + z * inverseX - x * inverseZ;
+            const swingZ = z * twistW + w * inverseZ + x * inverseY - y * inverseX;
+            const swingW = w * twistW - x * inverseX - y * inverseY - z * inverseZ;
+            const swingLength = Math.hypot(swingX, swingY, swingZ, swingW) || 1;
+            values[cursor] = swingX / swingLength;
+            values[cursor + 1] = swingY / swingLength;
+            values[cursor + 2] = swingZ / swingLength;
+            values[cursor + 3] = swingW / swingLength;
+          }
         }
         tracks.push(track);
       }
@@ -1257,7 +1388,7 @@
       loadVrma(motion.url).then(function (animation) {
         if (token !== slot.motionToken || slot.vrm !== vrm) return;
         const metaVersion = vrm.meta && vrm.meta.metaVersion;
-        const clip = prepareMotionClip(createVRMAnimationClip(animation, vrm), metaVersion);
+        const clip = prepareMotionClip(createVRMAnimationClip(animation, vrm), metaVersion, vrm);
         restoreRestPose(slot);
         slot.mixer = new THREE.AnimationMixer(vrm.scene);
         const action = slot.mixer.clipAction(clip);
@@ -1553,17 +1684,17 @@
     userRig.visible = false;
     arScene.add(userRig);
     const cranium = new THREE.Mesh(
-      new THREE.SphereGeometry(0.5, 28, 20),
+      new THREE.SphereGeometry(1, 28, 20),
       new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true })
     );
-    cranium.scale.set(0.54, 0.62, 0.58);
-    cranium.position.set(0, 0.18, -0.46);
+    cranium.scale.set(0.47, 0.56, 0.45);
+    cranium.position.set(0, 0.16, -0.55);
     cranium.renderOrder = -1;
     cranium.frustumCulled = false;
     userRig.add(cranium);
     const propsGroup = new THREE.Group();
     propsGroup.name = "socketRig";
-    propsGroup.userData.hairLift = 0.1;
+    propsGroup.userData.hairLift = 0;
     userRig.add(propsGroup);
     const userSlot = { rig: propsGroup, propsKey: "", propEpoch: 0 };
     let faceOccluder = null;
@@ -1731,7 +1862,7 @@
 
     const LIVE_SOCKETS = {
       nose_bridge: [0, -0.042, 0],
-      crown: [0, 0.52, -0.30],
+      crown: [0, 0.45, -0.54],
       left_ear: [-0.50, -0.058, -0.468],
       right_ear: [0.50, -0.058, -0.468],
     };
@@ -2110,7 +2241,7 @@
         const crownLocal = toLocalArray(_crown, _nose, _targetQuat, width);
         liveSockets = {
           nose_bridge: [eyeLocal[0], round3(eyeLocal[1] - 0.1), -0.02],
-          crown: [crownLocal[0], round3(crownLocal[1] + 0.08), round3(crownLocal[2] - 0.24)],
+          crown: [crownLocal[0], round3(crownLocal[1] - 0.07), round3(crownLocal[2] - 0.24)],
           left_ear: toLocalArray(_leftEar, _nose, _targetQuat, width),
           right_ear: toLocalArray(_rightEar, _nose, _targetQuat, width),
         };
@@ -2352,6 +2483,7 @@
           syncModels(state.heads || []);
           syncOrderedMotions(state.heads || []);
           syncPlace(state);
+          warmCatalog(state);
         }
       } catch (err) {
         // Keep the last snapshot if the poll misses a beat.

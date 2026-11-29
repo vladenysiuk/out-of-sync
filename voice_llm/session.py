@@ -253,13 +253,11 @@ class Session:
 
     async def warmup(self) -> None:
         """Open the connection with a one-token streamed request."""
-        kwargs = self.provider.request_kwargs()
         stream = await self.client.chat.completions.create(
             model=self.provider.model,
             messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
             stream=True,
-            **kwargs,
+            **self.provider.completion_kwargs(1),
         )
         try:
             async for _chunk in stream:
@@ -538,9 +536,7 @@ class Session:
             await close_stream(stream)
 
     async def _open_stream(self, provider: Provider, messages: list[dict], tools: list | None) -> object:
-        kwargs = provider.request_kwargs()
-        if self.max_tokens is not None:
-            kwargs["max_tokens"] = self.max_tokens
+        kwargs = provider.completion_kwargs(self.max_tokens)
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"

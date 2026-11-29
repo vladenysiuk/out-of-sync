@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from voice_llm.config import ChatConfig, apply_overrides, load_config
-from voice_llm.provider import cheaper_inference, load_api_key
+from voice_llm.provider import SPECS, profile_of
 from voice_llm.session import Session
 
 LineSource = Callable[[], Awaitable[str | None]]
@@ -42,11 +42,7 @@ def build_session(config: ChatConfig | None = None) -> tuple[Session, Path, bool
     settings = config if config is not None else load_config(None, root)
     prompt_path, system = settings.resolve_system_prompt(root)
     session = Session(
-        cheaper_inference(
-            load_api_key(root / "hosts.env"),
-            model=settings.model,
-            base_url=settings.base_url,
-        ),
+        settings.open_provider(root / "hosts.env"),
         system_prompt=system,
         max_tokens=settings.max_tokens,
         max_turns=settings.max_turns,
@@ -163,7 +159,10 @@ async def stdin_lines(queue: asyncio.Queue[str | None]) -> None:
 
 async def run_chat(config: ChatConfig | None = None) -> None:
     session, prompt_path, recycle = build_session(config)
+    _print(f"provider {profile_of(session.provider)}\n")
     _print(f"model {session.provider.model}\n")
+    if session.provider.fallback is not None:
+        _print(f"fallback {profile_of(session.provider.fallback)}\n")
     _print(f"system prompt {prompt_path}\n")
     _print("Warming up the connection.\n")
     await session.warmup()
@@ -182,7 +181,12 @@ async def run_chat(config: ChatConfig | None = None) -> None:
 def parse_args(argv: list[str] | None = None) -> ChatConfig:
     parser = argparse.ArgumentParser(description="Talk to a streaming voice model.")
     parser.add_argument("--config", type=Path, help="Path to config.toml")
-    parser.add_argument("--model", help="Model id, overriding config.toml")
+    parser.add_argument(
+        "--provider",
+        choices=sorted(SPECS),
+        help="API profile: cheaper (API_CHEAPER_INFERENCE) or openai (API_OPENAI).",
+    )
+    parser.add_argument("--model", help="Model id for the selected provider, overriding config.toml")
     parser.add_argument(
         "--system",
         help="System prompt: a name from [system_prompts] or a path to a text file",
@@ -192,6 +196,7 @@ def parse_args(argv: list[str] | None = None) -> ChatConfig:
     config = load_config(args.config, _root())
     return apply_overrides(
         config,
+        provider=args.provider,
         model=args.model,
         system_prompt=args.system,
         max_tokens=args.max_tokens,

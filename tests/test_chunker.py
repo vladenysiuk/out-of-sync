@@ -174,3 +174,42 @@ def test_control_tags_hold_drop_and_trail_off_speech():
     ]
     assert [(s.kind, s.text) for s in feed("[hold]")] == [("control", "hold")]
     assert [(s.kind, s.text) for s in feed("[listen]")] == [("control", "idle")]
+
+
+def test_broken_and_naked_notes_are_repaired_and_never_spoken_as_code():
+    # Uppercase flat BB3, spaces before '(', missing comma C41, Note placeholder, enharmonic Cb4, unclosed tail
+    repaired = parse_sing(
+        "this(BB3,1) tune (C4, 2), Hum(D41) it(Note,1) till(Cb4,1/2). noon(A3"
+    )
+    assert repaired == [
+        ("this", "Bb3", 1.0),
+        ("tune", "C4", 2.0),
+        ("Hum", "D4", 1.0),
+        ("it", "D4", 1.0),
+        ("till", "B3", 0.5),
+        ("noon", "A3", 1.0),
+    ]
+
+    # Streaming char-by-char with sing_flush="note" repairs BB3 -> Bb3 without jamming on commas
+    note_chunker = Chunker(sing_flush="note")
+    streamed = []
+    for ch in "[sing]Catch(A3,1), this(BB3,1) tune(C4,2)![/sing]":
+        streamed.extend(note_chunker.push(ch))
+    streamed.extend(note_chunker.finish())
+    assert [(s.kind, s.text) for s in streamed] == [
+        ("sing", "Catch(A3,1)"),
+        ("sing", "this(Bb3,1)"),
+        ("sing", "tune(C4,2)"),
+    ]
+
+    # Naked note hook emitted without [sing]...[/sing] is promoted to sing instead of spoken aloud
+    naked_chunker = Chunker(sing_flush="note")
+    naked_out = []
+    for ch in "No rap, but this hook’s got teeth. Bet(C4,1) it(D4,1) bites(BB3,2)":
+        naked_out.extend(naked_chunker.push(ch))
+    naked_out.extend(naked_chunker.finish())
+    speech_texts = [s.text for s in naked_out if s.kind == "speech"]
+    sing_texts = [s.text for s in naked_out if s.kind == "sing"]
+    assert all("(" not in txt for txt in speech_texts)
+    assert sing_texts == ["Bet(C4,1)", "it(D4,1)", "bites(Bb3,2)"]
+

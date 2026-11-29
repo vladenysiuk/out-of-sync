@@ -18,10 +18,13 @@ from voice_llm.markup import (
     SING_CLOSE,
     SING_OPEN,
     SING_OPEN_RE,
+    SING_TOKEN_RE,
     emotion_from_tag,
     parse_control_tag,
     parse_note_open,
+    parse_sing,
     parse_sing_open,
+    strip_broken_note_markup,
 )
 from voice_llm.motions import MotionCue, motion_tag_at
 from voice_llm.places import PlaceCue, travel_tag_at
@@ -109,12 +112,40 @@ def _word_boundary(text: str, limit: int) -> int:
     return limit
 
 
+def _guard_open_paren_cut(text: str, cut: int, *, final: bool) -> int | None:
+    """Avoid slicing mid-note ``word(Bb3,`` before ``)`` arrives."""
+    if final or cut <= 0:
+        return cut
+    prefix = text[:cut]
+    open_p = prefix.rfind("(")
+    close_p = prefix.rfind(")")
+    if open_p > close_p and (len(prefix) - open_p) <= 24:
+        tok_start = open_p
+        while tok_start > 0 and prefix[tok_start - 1] == " ":
+            tok_start -= 1
+        while tok_start > 0 and not prefix[tok_start - 1].isspace():
+            tok_start -= 1
+        if prefix[:tok_start].strip():
+            return tok_start
+        return None
+    return cut
+
+
 def cut_index(text: str, *, first: bool, final: bool) -> int | None:
     """Exclusive end index of the next speakable prefix, or None to keep buffering."""
     if not text:
         return None
     punct: int | None = None
+    paren_depth = 0
     for index, char in enumerate(text):
+        if char == "(":
+            paren_depth += 1
+            continue
+        if char == ")":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if paren_depth > 0 and char != "\n":
+            continue
         decision = "no"
         if char in ".!?…\n":
             decision = _classify_period(text, index)
@@ -132,15 +163,18 @@ def cut_index(text: str, *, first: bool, final: bool) -> int | None:
 
     limit = FIRST_FLUSH if first else HARD_FLUSH
     length_cut = _word_boundary(text, limit) if len(text) >= limit else None
+    chosen: int | None = None
     if punct is not None and length_cut is not None:
-        return min(punct, length_cut)
-    if punct is not None:
-        return punct
-    if length_cut is not None:
-        return length_cut
-    if final and text.strip():
+        chosen = min(punct, length_cut)
+    elif punct is not None:
+        chosen = punct
+    elif length_cut is not None:
+        chosen = length_cut
+    elif final and text.strip():
         return len(text)
-    return None
+    if chosen is None:
+        return None
+    return _guard_open_paren_cut(text, chosen, final=final)
 
 
 def _suffix_prefix_len(text: str, marker: str) -> int:
@@ -151,19 +185,38 @@ def _suffix_prefix_len(text: str, marker: str) -> int:
     return 0
 
 
+_SING_SKIP_CHARS = frozenset("|,.;:!?/—–\"'“”‘’")
+
+
 def _split_notes(text: str, *, final: bool) -> tuple[list[str], str]:
     """Split complete ``word(Note,beats)`` or ``_(R,beats)`` tokens off the front of ``text``."""
     notes: list[str] = []
     cursor = 0
-    while cursor < len(text):
-        if text[cursor].isspace() or text[cursor] == "|":
+    n_len = len(text)
+    while cursor < n_len:
+        if text[cursor].isspace() or text[cursor] in _SING_SKIP_CHARS:
             cursor += 1
             continue
-        match = NOTE_RE.match(text, cursor)
-        if match is None:
-            break
-        notes.append(match.group(0))
-        cursor = match.end()
+        match = SING_TOKEN_RE.match(text, cursor)
+        if match is not None:
+            notes.append(match.group(0))
+            cursor = match.end()
+            continue
+        rem = text[cursor:]
+        # If the next token is still streaming before '(' or ')', wait for more characters.
+        next_open = rem.find("(")
+        next_space = rem.find(" ")
+        if not final:
+            if next_open < 0 and next_space < 0:
+                break
+            if next_open >= 0 and (next_space < 0 or next_open < next_space) and ")" not in rem[next_open:]:
+                break
+        # Stray bare word inside [sing]: skip past it if another token follows so the bar never jams.
+        nxt_tok = SING_TOKEN_RE.search(text, cursor + 1)
+        if nxt_tok is not None:
+            cursor = nxt_tok.start()
+            continue
+        break
     rest = text[cursor:]
     if final and rest.strip().strip("|").strip():
         notes.append(rest.strip().strip("|").strip())
@@ -220,7 +273,15 @@ class Chunker:
             cleaned = CONTROL_TAG_RE.sub("", cleaned)
             for marker in (SING_CLOSE, RAP_CLOSE, NOTE_CLOSE):
                 cleaned = re.sub(re.escape(marker), "", cleaned, flags=re.IGNORECASE)
-            cleaned = cleaned.strip()
+            cleaned = strip_broken_note_markup(cleaned)
+        elif kind == "sing":
+            parsed = parse_sing(cleaned)
+            if not parsed:
+                return None
+            cleaned = " ".join(
+                f"_(R,{beats:g})" if note == "R" else f"{syl}({note},{beats:g})"
+                for syl, note, beats in parsed
+            )
         if not cleaned:
             return None
         segment = Segment(
@@ -442,9 +503,7 @@ class Chunker:
             cut = cut_index(region, first=self._spoken_count == 0, final=final and split is None)
             if cut is None:
                 if split is not None and region.strip():
-                    pending = self._emit("speech", region)
-                    if pending:
-                        out.append(pending)
+                    self._emit_speech_slice(out, region)
                     self.buf = self.buf[len(region) :]
                     continue
                 if split is not None:
@@ -453,10 +512,55 @@ class Chunker:
                 return out
             if cut <= 0:
                 return out
-            segment = self._emit("speech", region[:cut])
+            self._emit_speech_slice(out, region[:cut])
             self.buf = self.buf[cut:]
-            if segment:
-                out.append(segment)
+
+    def _emit_speech_slice(self, out: list[Segment], raw_text: str) -> None:
+        """Emit ``raw_text`` as speech, promoting any unwrapped ``word(Note,beats)`` runs to ``sing``."""
+        matches = list(NOTE_RE.finditer(raw_text))
+        if not matches:
+            seg = self._emit("speech", raw_text)
+            if seg:
+                out.append(seg)
+            return
+
+        cursor = 0
+        idx = 0
+        while idx < len(matches):
+            m = matches[idx]
+            before = raw_text[cursor : m.start()]
+            if before.strip().strip("|,.;:!?"):
+                sp = self._emit("speech", before)
+                if sp:
+                    out.append(sp)
+            # Group contiguous naked note tokens separated only by spaces/punctuation/barlines.
+            run_tokens = [m.group(0)]
+            run_end = m.end()
+            while idx + 1 < len(matches):
+                between = raw_text[run_end : matches[idx + 1].start()]
+                if all(ch.isspace() or ch in _SING_SKIP_CHARS for ch in between):
+                    idx += 1
+                    run_tokens.append(matches[idx].group(0))
+                    run_end = matches[idx].end()
+                else:
+                    break
+            if self.sing_flush == "note":
+                for tok in run_tokens:
+                    s_seg = self._emit("sing", tok)
+                    if s_seg:
+                        out.append(s_seg)
+            else:
+                s_seg = self._emit("sing", " ".join(run_tokens))
+                if s_seg:
+                    out.append(s_seg)
+            cursor = run_end
+            idx += 1
+
+        tail = raw_text[cursor:]
+        if tail.strip().strip("|,.;:!?"):
+            sp = self._emit("speech", tail)
+            if sp:
+                out.append(sp)
 
     def _emit_notes(self, out: list[Segment], notes: list[str]) -> None:
         for note in notes:

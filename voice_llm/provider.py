@@ -10,6 +10,8 @@ from openai import AsyncOpenAI
 
 DEFAULT_BASE_URL = "https://api.cheaperinference.com/v1"
 DEFAULT_MODEL = "qwen-3-14b"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_MODEL = "gpt-4.1-mini"
 
 
 @dataclass
@@ -28,6 +30,9 @@ class Provider:
     include_stream_usage: bool = True
     disable_thinking: bool = True
     thinking_extra_body: dict | None = None
+    # gpt-4.1 and the Cheaper Inference gateway take max_tokens.
+    # OpenAI gpt-5, gpt-6, and o-series reject it.
+    token_param: str = "max_tokens"
     fallback: Provider | None = field(default=None, repr=False)
 
     def request_kwargs(self) -> dict:
@@ -38,6 +43,23 @@ class Provider:
             kwargs["extra_body"] = dict(self.thinking_extra_body)
         return kwargs
 
+    def completion_kwargs(self, max_tokens: int | None) -> dict:
+        """Stream options, thinking flags, and this provider's token-limit field."""
+        kwargs = self.request_kwargs()
+        if max_tokens is not None:
+            kwargs[self.token_param] = max_tokens
+        return kwargs
+
+
+# Qwen ignores enable_thinking unless the chat template is told as well.
+# Other Cheaper Inference models reject enable_thinking as an unknown parameter.
+_QWEN_THINKING_OFF = {
+    "enable_thinking": False,
+    "chat_template_kwargs": {"enable_thinking": False},
+    "reasoning_effort": "none",
+    "ranking": "speed",
+}
+
 
 def cheaper_inference(
     api_key: str,
@@ -45,22 +67,90 @@ def cheaper_inference(
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
 ) -> Provider:
+    thinking = _QWEN_THINKING_OFF if "qwen" in model.lower() else None
     return Provider(
         name="cheaper-inference",
         base_url=base_url,
         api_key=api_key,
         model=model,
         include_stream_usage=True,
-        disable_thinking=True,
-        # enable_thinking alone is ignored for this model. Qwen only skips
-        # the hidden think block when the chat template is told so.
-        thinking_extra_body={
-            "enable_thinking": False,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "reasoning_effort": "none",
-            "ranking": "speed",
-        },
+        disable_thinking=thinking is not None,
+        thinking_extra_body=thinking,
+        token_param="max_tokens",
     )
+
+
+def openai_api(
+    api_key: str,
+    *,
+    model: str = OPENAI_MODEL,
+    base_url: str = OPENAI_BASE_URL,
+) -> Provider:
+    """Direct OpenAI. No Qwen thinking flags; those are rejected by this API."""
+    return Provider(
+        name="openai",
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        include_stream_usage=True,
+        disable_thinking=False,
+        token_param=_openai_token_param(model),
+    )
+
+
+def _openai_token_param(model: str) -> str:
+    """Pick the token-limit field this OpenAI model accepts."""
+    name = model.lower()
+    if name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Built-in endpoint: env var for the key, default URL, and default models."""
+
+    key_env: str
+    base_url: str
+    default_model: str
+    default_director_model: str
+    kind: str
+
+
+SPECS: dict[str, ProviderSpec] = {
+    "cheaper": ProviderSpec(
+        key_env="API_CHEAPER_INFERENCE",
+        base_url=DEFAULT_BASE_URL,
+        default_model=DEFAULT_MODEL,
+        default_director_model=DEFAULT_MODEL,
+        kind="cheaper",
+    ),
+    "openai": ProviderSpec(
+        key_env="API_OPENAI",
+        base_url=OPENAI_BASE_URL,
+        default_model=OPENAI_MODEL,
+        default_director_model=OPENAI_MODEL,
+        kind="openai",
+    ),
+}
+
+
+def profile_of(provider: Provider) -> str:
+    """Config profile name for a built provider: ``cheaper`` or ``openai``."""
+    if provider.name == "cheaper-inference":
+        return "cheaper"
+    return provider.name
+
+
+def make_provider(name: str, api_key: str, *, model: str, base_url: str) -> Provider:
+    """Build the named profile. ``name`` is ``cheaper`` or ``openai``."""
+    spec = SPECS.get(name)
+    if spec is None:
+        known = ", ".join(sorted(SPECS))
+        raise ValueError(f"unknown provider {name!r}. Known providers: {known}.")
+    if spec.kind == "cheaper":
+        return cheaper_inference(api_key, model=model, base_url=base_url)
+    return openai_api(api_key, model=model, base_url=base_url)
 
 
 def load_api_key(path: str | Path = "hosts.env", name: str = "API_CHEAPER_INFERENCE") -> str:

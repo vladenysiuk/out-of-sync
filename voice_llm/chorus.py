@@ -29,7 +29,7 @@ from voice_llm.markup import parse_rap, parse_sing
 from voice_llm.motions import MotionCue, motion_prompt, schedule_stage_motion
 from voice_llm.places import PlaceCue, place_prompt, schedule_stage_place
 from voice_llm.props import PROP_PROMPT, PropMove, schedule_stage_prop
-from voice_llm.provider import cheaper_inference, load_api_key
+from voice_llm.provider import SPECS, profile_of
 from voice_llm.session import Session
 from voice_llm.stage_log import channel_identity_prompt, performer_identity_prompt
 from voice_llm.sing import (
@@ -263,11 +263,7 @@ def build_agents(config: ChatConfig, root: Path | None = None) -> list[Agent]:
     """One session per name, sharing the model and the base system prompt."""
     folder = root or _root()
     _, base = config.resolve_system_prompt(folder)
-    provider = cheaper_inference(
-        load_api_key(folder / "hosts.env"),
-        model=config.model,
-        base_url=config.base_url,
-    )
+    provider = config.open_provider(folder / "hosts.env")
     names = config.chorus_names
     use_channels = config.chorus_mode == "channels"
     agents: list[Agent] = []
@@ -294,11 +290,7 @@ def build_director(config: ChatConfig, root: Path | None = None) -> Session | No
     if config.chorus_mode != "channels" or not config.director_enabled:
         return None
     folder = root or _root()
-    provider = cheaper_inference(
-        load_api_key(folder / "hosts.env"),
-        model=config.director_model,
-        base_url=config.base_url,
-    )
+    provider = config.open_provider(folder / "hosts.env", director=True)
     return Session(
         provider,
         system_prompt="",
@@ -969,9 +961,13 @@ async def run_from_config(
     director = build_director(config)
     use_channels = active_mode == "channels"
     roster = ", ".join(f"{agent.name} ({agent.voice})" for agent in agents)
+    _print(f"provider {config.provider}\n")
     _print(f"model {config.model}\n")
     if director is not None:
         _print(f"director {config.director_model}\n")
+    fallback = agents[0].session.provider.fallback if agents else None
+    if fallback is not None:
+        _print(f"fallback {profile_of(fallback)}\n")
     _print(f"agents {roster}\n")
     if config.listen_enabled:
         guards = ["silero vad"]
@@ -993,6 +989,10 @@ async def run_from_config(
         warmups.append(
             asyncio.to_thread(warmup_listener, config.stt_model, config.stt_quantization)
         )
+    if config.stage_enabled:
+        from voice_llm.faces import warmup_stage_assets
+
+        warmups.append(asyncio.to_thread(warmup_stage_assets))
     await asyncio.gather(*warmups)
     stage = _open_stage(config)
     try:
@@ -1107,7 +1107,12 @@ async def _read_topic(read_line: Callable[[], Awaitable[str]] | None = None) -> 
 def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, int | None]:
     parser = argparse.ArgumentParser(description="Agents talk, rap, or sing in turns or simultaneously.")
     parser.add_argument("--config", type=Path, help="Path to config.toml")
-    parser.add_argument("--model", help="Model id, overriding config.toml")
+    parser.add_argument(
+        "--provider",
+        choices=sorted(SPECS),
+        help="API profile: cheaper (API_CHEAPER_INFERENCE) or openai (API_OPENAI).",
+    )
+    parser.add_argument("--model", help="Model id for the selected provider, overriding config.toml")
     parser.add_argument(
         "--system",
         help="System prompt: a name from [system_prompts] or a path to a text file",
@@ -1209,7 +1214,9 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
     config = load_config(args.config, _root())
     config = apply_overrides(
         config,
+        provider=args.provider,
         model=args.model,
+        director_model=args.director_model,
         system_prompt=args.system,
         max_tokens=args.max_tokens,
     )
@@ -1221,8 +1228,6 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         config.chorus_simultaneous = False
     if args.director_enabled is not None:
         config.director_enabled = bool(args.director_enabled)
-    if args.director_model is not None:
-        config.director_model = args.director_model
     if args.show_notes is not None:
         config.show_notes = bool(args.show_notes)
     if args.no_stage:

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from voice_llm.provider import DEFAULT_BASE_URL, DEFAULT_MODEL
+from voice_llm.provider import SPECS, Provider, load_api_key, make_provider
 
 DEFAULT_PROMPTS = {
     "chat": "prompts/chat.txt",
@@ -16,7 +16,7 @@ DEFAULT_PROMPTS = {
 
 DEFAULT_CHORUS_NAMES = ["Ada", "Bea", "Cal"]
 DEFAULT_CHORUS_VOICES = ["Samantha", "Cori", "Moira"]
-DEFAULT_DIRECTOR_MODEL = DEFAULT_MODEL
+DEFAULT_PROVIDER = "cheaper"
 DEFAULT_STAGE_PROPS = [("Ada", "hat"), ("Bea", "glasses")]
 _FALLBACK_PROP_NAMES = frozenset(
     {"hat", "top_hat", "beanie", "wizard_hat", "beret", "glasses", "sunglasses"}
@@ -28,21 +28,40 @@ DEFAULT_SILENCE_MS = 550
 
 
 @dataclass
+class EndpointConfig:
+    """Model ids and base URL for one provider profile."""
+
+    model: str
+    director_model: str
+    base_url: str
+
+
+def default_endpoints() -> dict[str, EndpointConfig]:
+    return {
+        name: EndpointConfig(
+            model=spec.default_model,
+            director_model=spec.default_director_model,
+            base_url=spec.base_url,
+        )
+        for name, spec in SPECS.items()
+    }
+
+
+@dataclass
 class ChatConfig:
-    model: str = DEFAULT_MODEL
+    provider: str = DEFAULT_PROVIDER
+    endpoints: dict[str, EndpointConfig] = field(default_factory=default_endpoints)
     system_prompt: str = "chat"
     system_prompts: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PROMPTS))
     max_tokens: int = 2048
     max_turns: int = 10
     recycle: bool = False
-    base_url: str = DEFAULT_BASE_URL
     config_path: Path | None = None
     chorus_names: list[str] = field(default_factory=lambda: list(DEFAULT_CHORUS_NAMES))
     chorus_voices: list[str] = field(default_factory=lambda: list(DEFAULT_CHORUS_VOICES))
     chorus_simultaneous: bool = True
     chorus_mode: Literal["channels", "turns"] = "channels"
     director_enabled: bool = True
-    director_model: str = DEFAULT_DIRECTOR_MODEL
     show_notes: bool = True
     stage_enabled: bool = True
     stage_props: list[tuple[str, str]] = field(default_factory=lambda: list(DEFAULT_STAGE_PROPS))
@@ -75,6 +94,57 @@ class ChatConfig:
             )
         return path, path.read_text()
 
+    @property
+    def model(self) -> str:
+        return self.endpoints[self.provider].model
+
+    @model.setter
+    def model(self, value: str) -> None:
+        self.endpoints[self.provider].model = value
+
+    @property
+    def director_model(self) -> str:
+        return self.endpoints[self.provider].director_model
+
+    @director_model.setter
+    def director_model(self, value: str) -> None:
+        self.endpoints[self.provider].director_model = value
+
+    @property
+    def base_url(self) -> str:
+        return self.endpoints[self.provider].base_url
+
+    @base_url.setter
+    def base_url(self, value: str) -> None:
+        self.endpoints[self.provider].base_url = value
+
+    def open_provider(self, env_path: Path, *, director: bool = False) -> Provider:
+        """Build the active profile. The other profile is the one-shot first-token fallback.
+
+        A missing key for the fallback leaves ``fallback`` empty. A missing key
+        for the active profile still raises.
+        """
+        primary = self._provider(self.provider, env_path, director=director)
+        for name in self.endpoints:
+            if name == self.provider:
+                continue
+            try:
+                primary.fallback = self._provider(name, env_path, director=director)
+            except RuntimeError:
+                primary.fallback = None
+            break
+        return primary
+
+    def _provider(self, name: str, env_path: Path, *, director: bool) -> Provider:
+        endpoint = self.endpoints[name]
+        model = endpoint.director_model if director else endpoint.model
+        return make_provider(
+            name,
+            load_api_key(env_path, SPECS[name].key_env),
+            model=model,
+            base_url=endpoint.base_url,
+        )
+
 
 def load_config(path: Path | None, root: Path) -> ChatConfig:
     """Load ``config.toml``. A missing file keeps the built-in defaults."""
@@ -97,6 +167,7 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         director_model,
         show_notes,
     ) = _chorus_roster(raw.get("chorus"))
+    provider, endpoints = _provider_settings(raw, director_model)
     stage_enabled, stage_props, stage_models, stage_camera = _stage_settings(raw.get("stage"))
     (
         listen_enabled,
@@ -108,20 +179,19 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         voice_processing,
     ) = _listen_settings(raw.get("listen"))
     return ChatConfig(
-        model=str(raw.get("model", DEFAULT_MODEL)),
+        provider=provider,
+        endpoints=endpoints,
         system_prompt=str(raw.get("system_prompt", "chat")),
         system_prompts=dict(prompts),
         max_tokens=int(raw.get("max_tokens", 2048)),
         max_turns=int(raw.get("max_turns", 10)),
         recycle=bool(raw.get("recycle", False)),
-        base_url=str(raw.get("base_url", DEFAULT_BASE_URL)),
         config_path=config_path,
         chorus_names=names,
         chorus_voices=voices,
         chorus_simultaneous=simultaneous,
         chorus_mode=chorus_mode,
         director_enabled=director_enabled,
-        director_model=director_model,
         show_notes=show_notes,
         stage_enabled=stage_enabled,
         stage_props=stage_props,
@@ -137,10 +207,64 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
     )
 
 
+def _provider_settings(
+    raw: dict,
+    director_model: str | None,
+) -> tuple[str, dict[str, EndpointConfig]]:
+    """Active provider plus each profile's models.
+
+    A top-level ``model`` or ``base_url``, and ``chorus.director_model``, override
+    the active profile only. Other profiles keep the ids they will use as fallback.
+    """
+    endpoints = default_endpoints()
+    table = raw.get("providers", {})
+    if table is None:
+        table = {}
+    if not isinstance(table, dict):
+        raise ValueError("providers must be a table")
+    for name, section in table.items():
+        if name not in endpoints:
+            known = ", ".join(sorted(endpoints))
+            raise ValueError(f"unknown provider {name!r}. Known providers: {known}.")
+        if not isinstance(section, dict):
+            raise ValueError(f"providers.{name} must be a table")
+        endpoint = endpoints[name]
+        if "model" in section:
+            endpoint.model = _required_text(section["model"], f"providers.{name}.model")
+        if "director_model" in section:
+            endpoint.director_model = _required_text(
+                section["director_model"], f"providers.{name}.director_model"
+            )
+        if "base_url" in section:
+            endpoint.base_url = _required_text(section["base_url"], f"providers.{name}.base_url")
+    provider = str(raw.get("provider", DEFAULT_PROVIDER)).strip().lower()
+    if provider not in endpoints:
+        known = ", ".join(sorted(endpoints))
+        raise ValueError(f"unknown provider {provider!r}. Known providers: {known}.")
+    active = endpoints[provider]
+    if "model" in raw:
+        active.model = _required_text(raw["model"], "model")
+    if "base_url" in raw:
+        active.base_url = _required_text(raw["base_url"], "base_url")
+    if director_model is not None:
+        active.director_model = director_model
+    return provider, endpoints
+
+
+def _required_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    return value.strip()
+
+
 def _chorus_roster(
     section: object,
-) -> tuple[list[str], list[str], bool, Literal["channels", "turns"], bool, str, bool]:
-    """Names, voices, mode, director settings, and backstage visibility for the chorus."""
+) -> tuple[list[str], list[str], bool, Literal["channels", "turns"], bool, str | None, bool]:
+    """Names, voices, mode, director settings, and backstage visibility for the chorus.
+
+    The director-model entry is ``None`` unless ``chorus.director_model`` is set.
+    That key overrides the active provider only.
+    """
     if section is None:
         return (
             list(DEFAULT_CHORUS_NAMES),
@@ -148,7 +272,7 @@ def _chorus_roster(
             True,
             "channels",
             True,
-            DEFAULT_DIRECTOR_MODEL,
+            None,
             True,
         )
     if not isinstance(section, dict):
@@ -170,10 +294,9 @@ def _chorus_roster(
         simultaneous = True
         mode = "channels"
     director_enabled = bool(section.get("director", True))
-    raw_director_model = section.get("director_model", DEFAULT_DIRECTOR_MODEL)
-    if not isinstance(raw_director_model, str) or not raw_director_model.strip():
-        raise ValueError("chorus.director_model must be a non-empty string")
-    director_model = raw_director_model.strip()
+    director_model: str | None = None
+    if "director_model" in section:
+        director_model = _required_text(section["director_model"], "chorus.director_model")
     show_notes = bool(section.get("show_notes", True))
     if not isinstance(names, list) or not all(isinstance(item, str) and item.strip() for item in names):
         raise ValueError("chorus.names must be a list of strings")
@@ -287,12 +410,22 @@ def _listen_settings(
 def apply_overrides(
     config: ChatConfig,
     *,
+    provider: str | None = None,
     model: str | None = None,
+    director_model: str | None = None,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
 ) -> ChatConfig:
+    if provider is not None:
+        name = provider.strip().lower()
+        if name not in config.endpoints:
+            known = ", ".join(sorted(config.endpoints))
+            raise ValueError(f"unknown provider {name!r}. Known providers: {known}.")
+        config.provider = name
     if model is not None:
         config.model = model
+    if director_model is not None:
+        config.director_model = director_model
     if system_prompt is not None:
         config.system_prompt = system_prompt
     if max_tokens is not None:
