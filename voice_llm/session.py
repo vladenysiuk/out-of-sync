@@ -14,6 +14,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 from voice_llm.chunker import Chunker, Segment, SingFlush
 from voice_llm.metrics import TurnStats, log_turn
 from voice_llm.motions import motion_tags_from_tool_calls
+from voice_llm.places import place_tags_from_tool_calls
 from voice_llm.props import tags_from_tool_calls
 from voice_llm.provider import Provider, build_client
 
@@ -517,6 +518,7 @@ class Session:
                     for part in (
                         tags_from_tool_calls(calls),
                         motion_tags_from_tool_calls(calls),
+                        place_tags_from_tool_calls(calls),
                     )
                     if part
                 )

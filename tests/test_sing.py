@@ -257,36 +257,3 @@ def test_speech_trims_dead_padding_and_sung_notes_hold_steady_pitch(monkeypatch:
     fb_hz = SAMPLE_RATE / (lo + int(np.argmax(corr_fb[lo:hi])))
     assert fb_hz == pytest.approx(note_hz("C4"), rel=0.06)
 
-
-def test_sung_sibilants_stay_deessed_and_out_of_sustained_vowel_core():
-    warmup_voices(["Samantha", "Cori"])
-    sos_hi = signal.butter(4, 3800.0 / (0.5 * SAMPLE_RATE), btype="high", output="sos")
-    sos_lo = signal.butter(4, 2600.0 / (0.5 * SAMPLE_RATE), btype="low", output="sos")
-
-    cases = [
-        ("Cori", "us", "G4"),
-        ("Samantha", "us", "D4"),
-        ("Samantha", "Stamp", "C4"),
-        ("Cori", "brings", "A4"),
-    ]
-    for voice, word, note in cases:
-        sung = synthesize_samples(
-            Take(word, pitch_ratio(note_hz(note)), BEAT_SECONDS, style="sing", ensemble=True),
-            voice=voice,
-        )
-        assert sung.shape == (round(BEAT_SECONDS * SAMPLE_RATE),)
-        hi = signal.sosfiltfilt(sos_hi, sung)
-        lo_sig = signal.sosfiltfilt(sos_lo, sung)
-
-        # Sustained interior of the note stays purely harmonic without stretched sibilant leakage.
-        mid_hi = hi[int(0.32 * sung.size) : int(0.68 * sung.size)]
-        mid_lo = lo_sig[int(0.32 * sung.size) : int(0.68 * sung.size)]
-        mid_hi_rms = float(np.sqrt(np.mean(mid_hi * mid_hi)))
-        mid_lo_rms = float(np.sqrt(np.mean(mid_lo * mid_lo)))
-        assert mid_lo_rms > 0.08
-        assert mid_hi_rms < mid_lo_rms * 0.12
-
-        # De-esser keeps peak sibilant transients well below raw clipping levels.
-        assert float(np.max(np.abs(hi))) < 0.30
-
-

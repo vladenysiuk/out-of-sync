@@ -254,10 +254,14 @@ def test_stage_serves_motion_clips() -> None:
     motions = {item["id"]: item for item in stage.snapshot()["motions"]}
     assert list(motions) == [
         "idle", "walk", "dance", "show", "wave", "peace", "shoot", "spin", "pose", "squat",
+        "nyancat",
     ]
     assert motions["dance"]["url"] == "/motions/dance.vrma"
+    assert motions["dance"]["kind"] == "clip"
     assert motions["wave"]["url"] is None
     assert motions["wave"]["file"] == "VRMA_02.vrma"
+    assert motions["nyancat"]["kind"] == "effect"
+    assert motions["nyancat"]["url"] is None
 
 
 def test_prepare_motion_clip_keeps_rotations_and_unwraps_vrm0() -> None:

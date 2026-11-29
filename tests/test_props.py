@@ -146,7 +146,7 @@ def test_stage_schedules_a_move_and_keeps_custom_props_in_the_snapshot() -> None
     assert "Gold Crown" in stage.snapshot()["custom_props"]["gold_crown"]["label"]
 
     names = [item["function"]["name"] for item in stage.prop_tool_definitions()]
-    assert names == ["move_stage_prop", "craft_stage_prop", "play_stage_motion"]
+    assert names == ["move_stage_prop", "craft_stage_prop", "play_stage_motion", "travel_stage"]
     assert stage.prop_tool_definitions()[0]["function"]["parameters"]["properties"]["from_target"]["enum"][0] == "storage"
 
 

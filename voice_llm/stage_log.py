@@ -7,14 +7,15 @@ from dataclasses import dataclass
 from typing import Literal
 
 from voice_llm.motions import motion_prompt
+from voice_llm.places import place_prompt
 from voice_llm.props import PROP_PROMPT
 
 ChannelStateKind = Literal["idle", "starting", "speaking", "singing", "rapping"]
 
 _VOCAL_LANES: tuple[tuple[str, str], ...] = (
-    ("lead melody", "C4–G4"),
-    ("high harmony / thirds", "E4–B4"),
-    ("low harmony / bass & echo", "G3–D4"),
+    ("lead melody", "A3–E4"),
+    ("upper thirds harmony", "C4–F4"),
+    ("low harmony / bass & echo", "F3–C4"),
 )
 
 
@@ -190,6 +191,8 @@ def performer_identity_prompt(base: str, name: str, names: Sequence[str]) -> str
         + PROP_PROMPT
         + "\n"
         + motion_prompt()
+        + "\n"
+        + place_prompt()
     )
     return base.rstrip() + "\n\n" + rules
 
@@ -215,8 +218,9 @@ def channel_identity_prompt(base: str, name: str, names: Sequence[str]) -> str:
         "stay silent by outputting [idle] (alone or right after [note]...[/note]) and let them finish. Do NOT jump "
         "in to speak unless you genuinely want to interject (e.g. a quick reaction, stopping a mistake, or answering "
         "a direct mid-line question)—never speak in parallel just to deliver your own separate take.\n"
-        "- Singing is the exception: Simultaneous voices ARE encouraged for [sing]! Join in harmony on [sing bar=N] "
-        "(or [sing]) whenever singing together.\n"
+        "- Singing is the exception: Simultaneous voices ARE encouraged for [sing] harmonies on 1-beat words and "
+        "1.5–2 beat phrase endings (keep fast 0.5-beat lines solo by ONE singer while others stay [idle]).\n"
+        "- No rap: Do not use [rap]; deliver roasts or hype banter as punchy speech or melodic singing.\n"
         "- Never jump in 3rd on speech: Jumping in over one speaker should be rare; jumping in 3rd when TWO speakers "
         "are already talking/overlapping is much worse and creates chaos—strictly output [idle] unless singing.\n"
         "- Get silent if interrupted: If somebody interjects while you are speaking, yield politely with [drop] so "
@@ -227,6 +231,8 @@ def channel_identity_prompt(base: str, name: str, names: Sequence[str]) -> str:
         + PROP_PROMPT
         + "\n"
         + motion_prompt()
+        + "\n"
+        + place_prompt()
     )
     return base.rstrip() + "\n\n" + rules
 
@@ -288,7 +294,7 @@ def channel_turn_messages(
     if not allow_idle:
         cue = (
             f"Curtain is up for {name}—do not output [idle]. "
-            "Optionally include a brief [note]...[/note], then speak, [rap], or [sing bar=1] now."
+            "Optionally include a brief [note]...[/note], then speak or [sing bar=1] now."
         )
     elif addressed:
         cue = (

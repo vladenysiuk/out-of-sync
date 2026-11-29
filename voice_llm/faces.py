@@ -43,6 +43,7 @@ from voice_llm.props import (
     move_from_arguments,
 )
 from voice_llm.motions import motion_tool_definitions
+from voice_llm.places import STUDIO_PLACE, canonical_place, place_snapshot, place_tool_definitions
 from voice_llm.props import prop_tool_definitions as build_prop_tools
 _PROP_ACTIONS = frozenset({"toggle", "add", "remove", "clear"})
 _USER_PROP_KEYS = frozenset({"you", "me"})
@@ -90,6 +91,27 @@ _BUNDLED_PROPS = ("top_hat", "beret")
 _MODEL_ROUTE_RE = re.compile(r"^/models/(\d+)\.vrm$")
 _PROP_MODEL_ROUTE_RE = re.compile(r"^/prop-models/([a-z0-9_]+)\.glb$")
 _MOTION_ROUTE_RE = re.compile(r"^/motions/([A-Za-z0-9_]+)\.vrma$")
+_PLACE_ROUTE_RE = re.compile(r"^/places/([A-Za-z0-9_]+\.(?:jpg|jpeg|png|webp))$", re.IGNORECASE)
+_PLACE_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+# id, button label, filename under voice_llm/places.
+# Add a row after dropping a wide photo in that folder. The tool only offers files that exist.
+# These five are CC0 on Wikimedia Commons.
+PLACE_CATALOG: tuple[tuple[str, str, str], ...] = (
+    ("tokyo", "Tokyo", "tokyo.jpg"),
+    ("seoul", "Seoul", "seoul.jpg"),
+    ("taipei", "Taipei", "taipei.jpg"),
+    ("singapore", "Singapore", "singapore.jpg"),
+    ("hong_kong", "Hong Kong", "hong_kong.jpg"),
+    ("cambridge_river", "Cambridge River", "cambridge_river.jpg"),
+    ("cambridge_kings", "Cambridge King's", "cambridge_kings.jpg"),
+    ("guangzhou", "Guangzhou", "guangzhou.jpg"),
+)
 
 # id, button label, filename under voice_llm/motions.
 # The first three ship in the repo. The VRMA_0N files are the free VRoid pack.
@@ -105,6 +127,8 @@ MOTION_CATALOG: tuple[tuple[str, str, str], ...] = (
     ("pose", "Pose", "VRMA_06.vrma"),
     ("squat", "Squat", "VRMA_07.vrma"),
 )
+# Screen overlays the singers can call with the same [motion] tag. No clip file.
+SCREEN_EFFECTS: tuple[tuple[str, str], ...] = (("nyancat", "Nyan Cat"),)
 _VRM_DOWNLOAD_LOCK = Lock()
 _PROP_DOWNLOAD_LOCK = Lock()
 
@@ -239,7 +263,10 @@ def _motions_dir() -> Path:
 
 
 def motion_catalog() -> list[dict[str, str | None]]:
-    """Button list for body clips. ``url`` is set only when the file is on disk."""
+    """Button list for body clips and screen effects.
+
+    A clip's ``url`` is set only when its file is on disk. Effects are always offered.
+    """
     folder = _motions_dir()
     catalog: list[dict[str, str | None]] = []
     for motion_id, label, filename in MOTION_CATALOG:
@@ -250,9 +277,53 @@ def motion_catalog() -> list[dict[str, str | None]]:
                 "label": label,
                 "file": filename,
                 "url": f"/motions/{filename}" if present else None,
+                "kind": "clip",
+            }
+        )
+    for effect_id, label in SCREEN_EFFECTS:
+        catalog.append(
+            {
+                "id": effect_id,
+                "label": label,
+                "file": None,
+                "url": None,
+                "kind": "effect",
             }
         )
     return catalog
+
+
+def _places_dir() -> Path:
+    return Path(__file__).with_name("places")
+
+
+def place_catalog() -> list[dict[str, str | None]]:
+    """Button list for backdrops. ``url`` is set only when the file is on disk."""
+    folder = _places_dir()
+    catalog: list[dict[str, str | None]] = []
+    for place_id, label, filename in PLACE_CATALOG:
+        present = (folder / filename).is_file()
+        catalog.append(
+            {
+                "id": place_id,
+                "label": label,
+                "file": filename,
+                "url": f"/places/{filename}" if present else None,
+            }
+        )
+    return catalog
+
+
+def load_place_bytes(filename: str) -> bytes:
+    """Read one catalogued backdrop from ``voice_llm/places``."""
+    allowed = {item[2] for item in PLACE_CATALOG}
+    cleaned = filename.lower()
+    if cleaned not in allowed:
+        raise FileNotFoundError(f"place {filename!r} was not found")
+    path = _places_dir() / cleaned
+    if not path.is_file():
+        raise FileNotFoundError(f"place {filename!r} was not found")
+    return path.read_bytes()
 
 
 def load_motion_bytes(filename: str) -> bytes:
@@ -493,6 +564,7 @@ class _Head:
     timeline: list[_MouthEvent] | None = None
     motion_id: str | None = None
     motion_token: int = 0
+    motion_speed: float = 1.0
 
     def __post_init__(self) -> None:
         if self.timeline is None:
@@ -554,6 +626,7 @@ class FaceStage:
         self._listening = False
         self._huddling = False
         self._show_notes = bool(show_notes)
+        self._place = STUDIO_PLACE
         self._notes: deque[tuple[str, str, str, float]] = deque(maxlen=6)
         self._user_text: str | None = None
         self._server: ThreadingHTTPServer | None = None
@@ -598,7 +671,11 @@ class FaceStage:
                         "sockets": sockets,
                         "props": list(head.props),
                         "motion": (
-                            {"id": head.motion_id, "token": head.motion_token}
+                            {
+                                "id": head.motion_id,
+                                "token": head.motion_token,
+                                "speed": head.motion_speed,
+                            }
                             if head.motion_id and head.motion_token
                             else None
                         ),
@@ -611,6 +688,7 @@ class FaceStage:
             camera = self._camera
             custom_props = {name: spec.as_dict() for name, spec in self._custom.items()}
             storage = list(self._storage)
+            place_id = self._place
             notes = (
                 [
                     {"sender": sender, "target": target, "text": text}
@@ -634,6 +712,8 @@ class FaceStage:
             "motions": motion_catalog(),
             "custom_props": custom_props,
             "storage": storage,
+            "place": place_snapshot(place_id),
+            "places": place_catalog(),
         }
 
     def set_listening(self, active: bool, *, user_text: str | None = None) -> None:
@@ -719,6 +799,15 @@ class FaceStage:
             except FileNotFoundError:
                 return 404, "text/plain; charset=utf-8", b"motion not found"
             return 200, "model/gltf-binary", data
+        place_match = _PLACE_ROUTE_RE.match(clean)
+        if place_match is not None:
+            filename = place_match.group(1)
+            try:
+                data = load_place_bytes(filename)
+            except FileNotFoundError:
+                return 404, "text/plain; charset=utf-8", b"place not found"
+            kind = _PLACE_TYPES.get(Path(filename).suffix.lower(), "application/octet-stream")
+            return 200, kind, data
         return 404, "text/plain; charset=utf-8", b"not found"
 
     def handle_post(self, path: str, body: bytes) -> tuple[int, str, bytes]:
@@ -726,6 +815,8 @@ class FaceStage:
         clean = urlsplit(path).path
         if clean == "/gesture":
             return self._handle_gesture(body)
+        if clean == "/place":
+            return self._handle_place(body)
         if clean != "/props":
             return 404, "text/plain; charset=utf-8", b"not found"
         try:
@@ -745,6 +836,23 @@ class FaceStage:
             return 400, "application/json", json.dumps({"error": "action must be a string"}).encode()
         try:
             self.set_prop(target, prop, action=action)
+        except ValueError as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}).encode()
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_place(self, body: bytes) -> tuple[int, str, bytes]:
+        """Switch the shared backdrop."""
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict):
+            return 400, "application/json", json.dumps({"error": "place body must be an object"}).encode()
+        place = payload.get("place")
+        if not isinstance(place, str):
+            return 400, "application/json", json.dumps({"error": "place must be a string"}).encode()
+        try:
+            self.apply_place(place)
         except ValueError as exc:
             return 400, "application/json", json.dumps({"error": str(exc)}).encode()
         return 200, "application/json", json.dumps(self.snapshot()).encode()
@@ -886,23 +994,52 @@ class FaceStage:
 
         self._arm(max(0.0, delay), fire)
 
-    def schedule_motion(self, target: str, motion: str, *, delay: float) -> None:
-        """Play ``motion`` on ``target`` after ``delay`` seconds, in step with speech."""
+    def current_place(self) -> str:
+        """Backdrop id the stage is showing. ``studio`` means the plain room."""
+        with self._lock:
+            return self._place
+
+    def apply_place(self, place: str) -> str:
+        """Show ``place`` immediately. ``studio`` clears the photo."""
+        canonical = canonical_place(place)
+        with self._lock:
+            if self._closed:
+                raise ValueError("stage is closed")
+            self._place = canonical
+            return self._place
+
+    def schedule_place(self, place: str, *, delay: float) -> None:
+        """Show ``place`` after ``delay`` seconds, in step with queued speech."""
 
         def fire() -> None:
             try:
-                self._apply_motion(target, motion)
+                self.apply_place(place)
             except ValueError:
                 return
 
         self._arm(max(0.0, delay), fire)
 
-    def _apply_motion(self, target: str, motion: str) -> None:
-        from voice_llm.motions import REST_MOTION, available_motion_ids
+    def schedule_motion(self, target: str, motion: str, *, delay: float, speed: float = 1.0) -> None:
+        """Play ``motion`` on ``target`` after ``delay`` seconds, in step with speech.
+
+        ``speed`` is the playback rate. Positive plays forward, negative plays backward.
+        """
+
+        def fire() -> None:
+            try:
+                self._apply_motion(target, motion, speed)
+            except ValueError:
+                return
+
+        self._arm(max(0.0, delay), fire)
+
+    def _apply_motion(self, target: str, motion: str, speed: float = 1.0) -> None:
+        from voice_llm.motions import REST_MOTION, available_motion_ids, playback_speed
 
         cleaned = motion.strip().lower()
         if cleaned == REST_MOTION:
             canonical = REST_MOTION
+            rate = 1.0
         else:
             canonical = next(
                 (motion_id for motion_id in available_motion_ids() if motion_id.lower() == cleaned),
@@ -910,6 +1047,7 @@ class FaceStage:
             )
             if canonical is None:
                 raise ValueError(f"unknown stage motion {motion!r}")
+            rate = playback_speed(speed)
         who = target.strip()
         with self._lock:
             if self._closed:
@@ -928,11 +1066,12 @@ class FaceStage:
                 if head.name in chosen:
                     head.motion_id = canonical
                     head.motion_token = token
+                    head.motion_speed = rate
 
     def prop_tool_definitions(self) -> list[dict]:
-        """Tool schemas for moving props, crafting props, and playing body motions."""
+        """Tool schemas for props, body motions, and shared backdrops."""
         names = [head.name for head in self._heads]
-        return [*build_prop_tools(names), *motion_tool_definitions(names)]
+        return [*build_prop_tools(names), *motion_tool_definitions(names), *place_tool_definitions()]
 
     def call_move_tool(self, arguments: Mapping[str, object]) -> dict[str, list[str]]:
         """Run a ``move_stage_prop`` tool call."""

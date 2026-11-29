@@ -46,6 +46,7 @@ from voice_llm.sing import (
     wav_seconds,
 )
 from voice_llm.motions import MotionCue, schedule_stage_motion
+from voice_llm.places import STUDIO_PLACE, PlaceCue, schedule_stage_place
 from voice_llm.props import (
     PropMove,
     apply_prop,
@@ -76,14 +77,14 @@ Play = Callable[[bytes], None]
 DirectorAction = Literal["speak", "interject", "sing", "yield"]
 
 MAX_LOOKAHEAD_BEATS = 5
-SONG_RENDEZVOUS_TIMEOUT_SEC = 3.0
+SONG_RENDEZVOUS_TIMEOUT_SEC = 3.5
 SONG_GATE_LEAD_SEC = 0.05
 INTERJECT_MIN_HEARD_SEC = 0.35
 
 _DEFAULT_SONG_LANES: tuple[str, ...] = (
-    "lead melody (C4–G4)",
-    "high thirds harmony (E4–B4)",
-    "low harmony / bass (G3–C4)",
+    "lead melody (A3–E4)",
+    "upper thirds harmony (C4–F4)",
+    "low harmony / bass (F3–C4)",
 )
 
 # Allows optional whitespace before parentheses so "Prilo (1)" and "Deck(1)" both parse cleanly.
@@ -316,6 +317,32 @@ def is_yield_permitted(
     return beats_since_user >= 6
 
 
+def _bars_have_short_notes(bars: Sequence[str], *, min_choir_beats: float = 1.0) -> bool:
+    """Return True if any non-rest lyric token in ``bars`` is shorter than ``min_choir_beats``."""
+    for bar in bars:
+        for word, beats in parse_lead_sheet_bar(bar):
+            if word != "_" and beats < min_choir_beats - 1e-3:
+                return True
+    return False
+
+
+def _narrow_to_solo_role(roles: dict[str, str], fallback_speaker: str) -> dict[str, str]:
+    """Keep only one soloist when short notes (<1 beat) were scheduled for multiple singers."""
+    if len(roles) <= 1:
+        return roles
+    for name, role in roles.items():
+        if "solo" in role.lower():
+            return {name: role}
+    for name, role in roles.items():
+        low = role.lower()
+        if "lead" in low or "melody" in low:
+            return {name: role}
+    if fallback_speaker in roles:
+        return {fallback_speaker: "solo melody (C4–G4)"}
+    first_name = next(iter(roles))
+    return {first_name: roles[first_name]}
+
+
 def parse_director_plan(
     raw: str,
     names: Sequence[str],
@@ -391,11 +418,14 @@ def parse_director_plan(
         if not roles:
             for idx, name in enumerate(roster):
                 roles[name] = _DEFAULT_SONG_LANES[idx % len(_DEFAULT_SONG_LANES)]
+        capped_bars = tuple(bars[:8])
+        if len(roles) > 1 and _bars_have_short_notes(capped_bars):
+            roles = _narrow_to_solo_role(roles, default_speaker)
         return DirectorPlan(
             action="sing",
             key=key,
             title=title,
-            bars=tuple(bars[:8]),
+            bars=capped_bars,
             roles=roles,
             cue=cue,
         )
@@ -450,20 +480,26 @@ def director_messages(
         else ""
     )
     system = (
-        f"You are the backstage Director for a live vocal trio ({roster}). "
+        f"You are the backstage Director for a live female vocal trio ({roster}). "
         "Keep the flow lively, continuous, and free of awkward pauses! "
+        "Never ask the girls to rap (they do not rap—use witty spoken banter or melodic singing for roasts and hype). "
         "Output ONLY a single compact JSON object choosing the next beat—no prose, no markdown.\n"
         "Actions:\n"
-        '- "speak" (default for conversation & banter): {"action":"speak","speaker":"NAME","cue":"brief 3-8 word stage direction"}. '
+        '- "speak" (default for conversation, jokes & roasts): {"action":"speak","speaker":"NAME","cue":"brief 3-8 word stage direction"}. '
         "Only ONE person speaks; never write their dialogue. Rotate naturally or pick whoever was addressed.\n"
         '- "interject" (occasional—when cutting someone off mid-sentence is funny or urgent): '
         '{"action":"interject","speaker":"NAME1","interjector":"NAME2","after_words":5,"cue":"why NAME2 cuts in"}. '
         "NAME1 will automatically yield politely when NAME2 jumps in.\n"
-        '- "sing" (for songs, carols, rehearsals, or musical hooks): '
-        '{"action":"sing","title":"Song","key":"C major","bars":["word(1) word(1) word(2)","word(2) word(2)"],'
-        '"roles":{"Ada":"lead melody C4-G4","Bea":"high thirds E4-B4","Cal":"low harmony G3-C4"}}. '
-        "Write 2–8 bars per beat (use 4–8 bars or chain multiple consecutive `sing` beats when asked for a full song!). "
-        "Format every word strictly as `word(beats)` with NO space before `(` and `_(R,beats)` for rests so each bar totals 4 beats in one shared key. "
+        '- "sing" (for songs, carols, verses & hooks — write 2–4 bars per beat; chain multiple `sing` beats for full songs!): '
+        "Format every word strictly as `word(beats)` with NO space before `(` and `_(R,beats)` for rests so each bar totals 4 beats in one shared warm chest key (prefer `F major` or `G major` so all parts sit in `F3`–`F4` and never screech into `G4`–`B4`). "
+        "Keep real song rhythms natural (`1` beat on normal words and `1.5`–`2` beats only on phrase endings—do NOT stretch multi-syllable words to 2–4 beats!):\n"
+        "  1) SOLO VERSE (1 singer in `roles`, others `\"off\"` — preferred for verses or any fast `0.5`-beat words): "
+        '{"action":"sing","title":"Twinkle","key":"F major","bars":["Twinkle(1) twinkle(1) little(1) star(1)","How(1) I(1) wonder(2)"],'
+        '"roles":{"Ada":"solo melody F3-D4","Bea":"off","Cal":"off"}}.\n'
+        "  2) CHOIR HOOK (2–3 singers in `roles` — for choruses & endings, using `1`-beat words and `2`-beat phrase endings, never `0.5` beats): "
+        '{"action":"sing","title":"Song","key":"F major","bars":["word(1) word(1) word(2)","word(1) word(1) word(2)"],'
+        '"roles":{"Ada":"lead melody A3-E4","Bea":"upper thirds C4-F4","Cal":"low harmony F3-C4"}}.\n'
+        "  Alternate 2–4 bar SOLO verses (rotating Ada, Bea, Cal) with 2–4 bar CHOIR hooks; if the user asks for one voice at a time, keep `roles` to 1 singer! "
         "If a singer just asked to run it again or sing the next verse, immediately schedule the `sing` beat!\n"
         + yield_rule
     )
@@ -475,7 +511,7 @@ def director_messages(
     if addressed_speaker and beats_since_user == 0:
         hints.append(f"User directly addressed: {addressed_speaker} (prefer waking {addressed_speaker})")
     if wardrobe:
-        hints.append("Singers can [move] or [craft] props")
+        hints.append("Singers can [move] or [craft] props and [travel] the backdrop")
 
     user = f"[Conversation]\n{conv}\n\n"
     if wardrobe:
@@ -501,7 +537,9 @@ def performer_speak_messages(
     if wardrobe:
         sections.append("[Wardrobe]\n" + wardrobe)
     direction = f" ({cue})" if cue else ""
-    sections.append(f"Your turn on mic, {name}{direction}. Reply naturally in 1–2 short sentences.")
+    sections.append(
+        f"Your turn on mic, {name}{direction}. Reply naturally in 1–2 short spoken sentences (do not rap)."
+    )
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": "\n\n".join(sections)},
@@ -543,21 +581,28 @@ def performer_sing_messages(
     key: str,
     bar_templates: Sequence[Sequence[tuple[str, float]]],
     role: str,
+    ensemble: bool = True,
 ) -> list[dict[str, str]]:
     sections: list[str] = []
     if recent_public:
         sections.append("[Conversation]\n" + "\n".join(f"{e.speaker}: {e.text}" for e in recent_public[-6:]))
-    header = f"Ensemble song{f' ({title})' if title else ''} in {key} — your part: {role}."
+    kind_label = "Ensemble choir song" if ensemble else "Solo vocal verse"
+    header = f"{kind_label}{f' ({title})' if title else ''} in {key} — your part: {role}."
     template_lines = [
         f"  [sing bar={idx}] {format_bar_template(bar)} [/sing]"
         for idx, bar in enumerate(bar_templates, start=1)
     ]
+    lock_rule = (
+        "Keep the EXACT words, bar numbers, and beat numbers so all voices lock together in smooth sustained harmony. "
+        if ensemble
+        else "Keep the EXACT words, bar numbers, and beat numbers with smooth, expressive stepwise phrasing. "
+    )
     instructions = (
         f"{header}\n"
-        "Replace every `Note` in the shared lead sheet below with smooth, singable note names "
-        f"(such as C4, D4, E4, F#4, Bb3) fitting {key} and your harmony role ({role}). "
-        "Keep the EXACT words, bar numbers, and beat numbers so all 3 voices lock together. "
-        "Output ONLY the `[sing bar=N]...[/sing]` blocks (optional `[emotion=...]` first, no spoken text):\n"
+        "Replace every `Note` in the lead sheet below with smooth, warm chest-register note names "
+        f"(within F3–F4, such as G3, A3, Bb3, C4, D4, E4, F4—never high shrill G4–B4) fitting {key} and your role ({role}); avoid wide pitch jumps. "
+        + lock_rule
+        + "Output ONLY the `[sing bar=N]...[/sing]` blocks (optional `[emotion=...]` first, no spoken text):\n"
         + "\n".join(template_lines)
     )
     sections.append(instructions)
@@ -595,6 +640,7 @@ class _SynthItem:
     bar: int | None = None
     prop: PropMove | None = None
     motion: MotionCue | None = None
+    place: PlaceCue | None = None
 
 
 @dataclass
@@ -607,6 +653,7 @@ class _ReadyClip:
     bar: int | None = None
     prop: PropMove | None = None
     motion: MotionCue | None = None
+    place: PlaceCue | None = None
 
 
 @dataclass
@@ -719,6 +766,8 @@ class _DirectedCoordinator:
         self.spec_entries: list[PublicEntry] = list(self.log.public_entries)
         export = getattr(stage, "export_wardrobe", None)
         self.spec_wardrobe = export() if callable(export) else empty_wardrobe(self.names)
+        current_place = getattr(stage, "current_place", None)
+        self.spec_place = current_place() if callable(current_place) else STUDIO_PLACE
         self.spec_last_speaker: str | None = self._initial_last_speaker()
         self.spec_beats_since_user = 0
         self.planned_utterances = 0
@@ -760,7 +809,13 @@ class _DirectedCoordinator:
             self.spec_entries = self.spec_entries[-max(40, self.max_turns * 3) :]
 
     def _wardrobe_text(self) -> str:
-        return format_wardrobe(self.spec_wardrobe, self.names)
+        wardrobe = format_wardrobe(self.spec_wardrobe, self.names)
+        return f"{wardrobe} | place: {self.spec_place}"
+
+    def _apply_spec_place(self, cue: PlaceCue | None) -> None:
+        if cue is None:
+            return
+        self.spec_place = cue.place
 
     def _prop_tools(self) -> list[dict] | None:
         definitions = getattr(self.stage, "prop_tool_definitions", None)
@@ -919,6 +974,11 @@ class _DirectedCoordinator:
                             _ReadyClip(motion=item.motion, display_text=item.display_text, segment=item.segment)
                         )
                         continue
+                    if item.place is not None:
+                        await beat.clip_q.put(
+                            _ReadyClip(place=item.place, display_text=item.display_text, segment=item.segment)
+                        )
+                        continue
                     if item.take is None:
                         continue
                     wav, spans = await asyncio.to_thread(
@@ -968,6 +1028,14 @@ class _DirectedCoordinator:
                                 _SynthItem(motion=seg.motion, display_text=seg.text, segment=seg)
                             )
                         continue
+                    if seg.kind == "place":
+                        segments.append(seg)
+                        self._apply_spec_place(seg.place)
+                        if seg.place is not None:
+                            work_q.put_nowait(
+                                _SynthItem(place=seg.place, display_text=seg.text, segment=seg)
+                            )
+                        continue
                     segments.append(seg)
                     for item in self._speech_or_rap_items(seg):
                         work_q.put_nowait(item)
@@ -1014,6 +1082,11 @@ class _DirectedCoordinator:
                     if item.motion is not None:
                         await beat.victim_q.put(
                             _ReadyClip(motion=item.motion, display_text=item.display_text, segment=item.segment)
+                        )
+                        continue
+                    if item.place is not None:
+                        await beat.victim_q.put(
+                            _ReadyClip(place=item.place, display_text=item.display_text, segment=item.segment)
                         )
                         continue
                     if item.take is None:
@@ -1071,6 +1144,15 @@ class _DirectedCoordinator:
                                 )
                             first_clause_ev.set()
                             continue
+                        if seg.kind == "place":
+                            victim_segments.append(seg)
+                            self._apply_spec_place(seg.place)
+                            if seg.place is not None:
+                                v_work_q.put_nowait(
+                                    _SynthItem(place=seg.place, display_text=seg.text, segment=seg)
+                                )
+                            first_clause_ev.set()
+                            continue
                         victim_segments.append(seg)
                         for item in self._speech_or_rap_items(seg):
                             v_work_q.put_nowait(item)
@@ -1110,6 +1192,14 @@ class _DirectedCoordinator:
                             if seg.motion is not None:
                                 await beat.jumper_q.put(
                                     _ReadyClip(motion=seg.motion, display_text=seg.text, segment=seg)
+                                )
+                            continue
+                        if seg.kind == "place":
+                            jumper_segments.append(seg)
+                            self._apply_spec_place(seg.place)
+                            if seg.place is not None:
+                                await beat.jumper_q.put(
+                                    _ReadyClip(place=seg.place, display_text=seg.text, segment=seg)
                                 )
                             continue
                         jumper_segments.append(seg)
@@ -1167,6 +1257,7 @@ class _DirectedCoordinator:
         bar_templates = [parse_lead_sheet_bar(bar) for bar in plan.bars]
         snapshot = self._recent_speculative()
         spec_sung: dict[str, str] = {}
+        is_ensemble = len(beat.active_singers) > 1
 
         async def produce_singer(name: str) -> None:
             agent = self.by_name[name]
@@ -1177,8 +1268,10 @@ class _DirectedCoordinator:
             bar_buckets: dict[int, list[tuple[str, str, float]]] = {}
             bar_emotions: dict[int, str | None] = {}
             next_auto_bar = 1
+            singer_pitch_mul: float | None = None
 
             async def flush_bar(bar_idx: int) -> None:
+                nonlocal singer_pitch_mul
                 raw_notes = bar_buckets.pop(bar_idx, [])
                 if not raw_notes:
                     return
@@ -1188,6 +1281,17 @@ class _DirectedCoordinator:
                     else None
                 )
                 aligned = align_sung_bar_to_template(raw_notes, tmpl)
+                if singer_pitch_mul is None:
+                    pitched_hz = [
+                        note_hz(note) for _syl, note, beats in aligned if beats > 0 and note != "R"
+                    ]
+                    if pitched_hz:
+                        singer_pitch_mul = (
+                            0.5
+                            if max(pitched_hz) > 370.0 and min(pitched_hz) * 0.5 >= 110.0
+                            else 1.0
+                        )
+                p_mul = singer_pitch_mul if singer_pitch_mul is not None else 1.0
                 emotion = bar_emotions.get(bar_idx)
                 cum_beats = 0.0
                 cum_samples = 0
@@ -1202,15 +1306,15 @@ class _DirectedCoordinator:
                     cum_samples = target_samples
                     b_str = f"{beats:g}"
                     if note == "R":
-                        take = Take("_", None, exact_sec, style="rest", ensemble=True)
+                        take = Take("_", None, exact_sec, style="rest", ensemble=is_ensemble)
                         tok = f"_(R,{b_str})"
                     else:
                         take = Take(
                             syllable,
-                            pitch_ratio(note_hz(note)),
+                            pitch_ratio(note_hz(note) * p_mul),
                             exact_sec,
                             style="sing",
-                            ensemble=True,
+                            ensemble=is_ensemble,
                         )
                         tok = f"{syllable}({note},{b_str})"
                     bar_token_strs.append(tok)
@@ -1229,8 +1333,8 @@ class _DirectedCoordinator:
                             bar=bar_idx,
                         )
                     )
+                if bar_idx == 1:
                     first_ev.set()
-
                 raw_sing_tokens.append((bar_idx, " ".join(bar_token_strs)))
 
             try:
@@ -1243,6 +1347,7 @@ class _DirectedCoordinator:
                         key=plan.key,
                         bar_templates=bar_templates,
                         role=role,
+                        ensemble=is_ensemble,
                     )
                     turn = agent.session.start_messages(msgs)
                     current_bar: int | None = None
@@ -1394,6 +1499,12 @@ class _DirectedCoordinator:
                         played_segments.append(clip.segment)
                     self._print_vocal(speaker, f"({clip.display_text})")
                     continue
+                if clip.place is not None:
+                    schedule_stage_place(self.stage, self.mixer, speaker, clip.place)
+                    if clip.segment is not None:
+                        played_segments.append(clip.segment)
+                    self._print_vocal(speaker, f"({clip.display_text})")
+                    continue
                 if clip.meta is None or clip.cue is None:
                     continue
                 if clip.segment is not None:
@@ -1470,6 +1581,12 @@ class _DirectedCoordinator:
                         victim_segments.append(clip.segment)
                     self._print_vocal(victim_name, f"({clip.display_text})")
                     continue
+                if clip.place is not None:
+                    schedule_stage_place(self.stage, self.mixer, victim_name, clip.place)
+                    if clip.segment is not None:
+                        victim_segments.append(clip.segment)
+                    self._print_vocal(victim_name, f"({clip.display_text})")
+                    continue
                 if clip.meta is None or clip.cue is None:
                     continue
                 if clip.segment is not None:
@@ -1540,6 +1657,12 @@ class _DirectedCoordinator:
                     continue
                 if clip.motion is not None:
                     schedule_stage_motion(self.stage, self.mixer, jumper_name, clip.motion)
+                    if clip.segment is not None:
+                        jumper_segments.append(clip.segment)
+                    self._print_vocal(jumper_name, f"({clip.display_text})")
+                    continue
+                if clip.place is not None:
+                    schedule_stage_place(self.stage, self.mixer, jumper_name, clip.place)
                     if clip.segment is not None:
                         jumper_segments.append(clip.segment)
                     self._print_vocal(jumper_name, f"({clip.display_text})")

@@ -24,7 +24,7 @@ def test_directed_notes_stay_private_and_never_evict_public_turns():
 
     sys_prompt = channel_identity_prompt("Base.", "Cal", ["Ada", "Bea", "Cal"])
     assert "low harmony" in sys_prompt
-    assert "G3–D4" in sys_prompt
+    assert "F3–C4" in sys_prompt
 
     msgs = channel_turn_messages(
         sys_prompt,

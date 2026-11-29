@@ -27,7 +27,7 @@ build-backend = "setuptools.build_meta"
 include = ["voice_llm*"]
 
 [tool.setuptools.package-data]
-voice_llm = ["stage.html", "motions/*.vrma"]
+voice_llm = ["stage.html", "motions/*.vrma", "places/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

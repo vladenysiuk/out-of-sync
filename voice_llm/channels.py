@@ -30,6 +30,7 @@ from voice_llm.sing import (
     wav_seconds,
 )
 from voice_llm.motions import MotionCue, schedule_stage_motion
+from voice_llm.places import PlaceCue, schedule_stage_place
 from voice_llm.props import PropMove, format_wardrobe, schedule_stage_prop
 from voice_llm.stage_log import (
     ChannelStateKind,
@@ -84,7 +85,7 @@ def segments_to_markup(segments: list[Segment]) -> str:
     for seg in segments:
         if seg.kind in ("note", "control"):
             continue
-        if seg.kind in ("prop", "motion"):
+        if seg.kind in ("prop", "motion", "place"):
             close_active()
             label = seg.text.strip()
             if not label:
@@ -242,6 +243,7 @@ class _QueuedWorkItem:
     gain: float = 1.0
     prop: PropMove | None = None
     motion: MotionCue | None = None
+    place: PlaceCue | None = None
 
 
 @dataclass
@@ -253,6 +255,7 @@ class _RenderedClipItem:
     gain: float = 1.0
     prop: PropMove | None = None
     motion: MotionCue | None = None
+    place: PlaceCue | None = None
 
 
 @dataclass
@@ -483,7 +486,11 @@ class _ChannelCoordinator:
         export = getattr(self.stage, "export_wardrobe", None)
         if not callable(export):
             return ""
-        return format_wardrobe(export(), self.canonical_order)
+        text = format_wardrobe(export(), self.canonical_order)
+        current = getattr(self.stage, "current_place", None)
+        if callable(current):
+            text = f"{text} | place: {current()}"
+        return text
 
     def _prop_tools(self) -> list[dict] | None:
         definitions = getattr(self.stage, "prop_tool_definitions", None)
@@ -683,6 +690,11 @@ class _ChannelCoordinator:
                             _RenderedClipItem(wav=b"", cue=None, meta=None, motion=item.motion)
                         )
                         continue
+                    if item.place is not None:
+                        await clip_q.put(
+                            _RenderedClipItem(wav=b"", cue=None, meta=None, place=item.place)
+                        )
+                        continue
                     if item.take is None:
                         continue
                     wav, spans = await asyncio.to_thread(
@@ -724,6 +736,10 @@ class _ChannelCoordinator:
                 if rendered.motion is not None:
                     await self._wait_unmuted()
                     schedule_stage_motion(self.stage, self.mixer, agent.name, rendered.motion)
+                    continue
+                if rendered.place is not None:
+                    await self._wait_unmuted()
+                    schedule_stage_place(self.stage, self.mixer, agent.name, rendered.place)
                     continue
                 await self._wait_unmuted()
                 if slot.dropped:
@@ -826,6 +842,15 @@ class _ChannelCoordinator:
                         self._print_vocal(agent.name, f"({segment.text})")
                         if segment.motion is not None:
                             work_q.put_nowait(_QueuedWorkItem(motion=segment.motion))
+                        if header_ready is not None:
+                            header_ready.set()
+                        continue
+
+                    if segment.kind == "place":
+                        slot.vocal_segments.append(segment)
+                        self._print_vocal(agent.name, f"({segment.text})")
+                        if segment.place is not None:
+                            work_q.put_nowait(_QueuedWorkItem(place=segment.place))
                         if header_ready is not None:
                             header_ready.set()
                         continue

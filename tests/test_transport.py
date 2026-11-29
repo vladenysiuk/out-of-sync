@@ -31,11 +31,20 @@ def test_rest_takes_render_exact_zero_samples_and_ensemble_harmony_keeps_octave(
 
     # Default voice_folded_hz still folds C5 -> C4 for solo Samantha
     assert voice_folded_hz(note_hz("C5"), "Samantha") == pytest.approx(note_hz("C4"), rel=1e-5)
-    # Ensemble harmony mode keeps high treble notes (A4, B4, C5) in written octave
-    for high_note in ("G4", "A4", "B4", "C5"):
-        assert voice_folded_hz(note_hz(high_note), "Samantha", ensemble=True) == pytest.approx(
-            note_hz(high_note), rel=1e-5
+    # Ensemble harmony mode keeps warm chest/mix notes (D3..F#4) at written octave
+    for chest_note in ("D3", "F3", "A3", "C4", "E4", "F4"):
+        assert voice_folded_hz(note_hz(chest_note), "Samantha", ensemble=True) == pytest.approx(
+            note_hz(chest_note), rel=1e-5
         )
+    # Shrill G4..C5 notes fold down an exact octave into G3..C4 to prevent sine-wave beeps
+    for high_note, folded_note in (("G4", "G3"), ("A4", "A3"), ("B4", "B3"), ("C5", "C4")):
+        assert voice_folded_hz(note_hz(high_note), "Cori", ensemble=True) == pytest.approx(
+            note_hz(folded_note), rel=1e-5
+        )
+
+    # Whole-bar octave guard keeps melodic step G4 -> F4 intact as G3 -> F3 instead of jumping G3 -> F4
+    high_bar = plan_bar_takes("Up(G4,1) above(G4,1) the(F4,1) world(F4,1)")
+    assert high_bar[0][0].pitch > high_bar[2][0].pitch
 
 
 def test_plan_bar_takes_eliminates_drift_and_pads_short_bars():

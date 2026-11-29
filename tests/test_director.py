@@ -8,8 +8,10 @@ from voice_llm.chorus import Agent, UserEvent, parse_args, run_chorus
 from voice_llm.config import load_config
 from voice_llm.director import (
     align_sung_bar_to_template,
+    director_messages,
     parse_director_plan,
     parse_lead_sheet_bar,
+    performer_sing_messages,
 )
 from voice_llm.faces import FaceStage
 from voice_llm.provider import Provider
@@ -381,9 +383,12 @@ def test_director_config_cli_and_pure_performer_prompt(tmp_path):
     assert "[note" not in sys_prompt
     assert "[idle]" not in sys_prompt
 
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
     cfg_default, _, _ = parse_args([])
     assert cfg_default.director_enabled is True
-    assert cfg_default.director_model == "qwen-3-14b"
+    assert cfg_default.director_model == load_config(None, root).director_model
 
     cfg_custom, _, _ = parse_args(["--director-model", "fast-conductor", "--no-director"])
     assert cfg_custom.director_enabled is False
@@ -541,4 +546,115 @@ async def test_five_turn_lookahead_caps_at_five_ahead_and_barge_in_discards_buff
         assert all(forbidden not in text for _s, text in chunks)
     assert ("You", "New topic!") in chunks
     assert ("Cal", "Switching to the new topic right away!") in chunks
+
+
+@pytest.mark.asyncio
+async def test_short_note_bars_force_solo_singer_while_long_notes_allow_choir(tmp_path):
+    """Short (<1 beat) notes narrow choir roles to a single soloist; long notes keep full choir."""
+    names = ["Ada", "Bea", "Cal"]
+
+    # Director prompt explicitly teaches CHOIR (long notes) vs SOLO VERSE (short notes) and bans rap
+    dir_sys = director_messages(names, [PublicEntry("You", "Roast this hackathon", 0)])[0]["content"]
+    assert "CHOIR" in dir_sys
+    assert "SOLO VERSE" in dir_sys
+    assert "do not rap" in dir_sys.lower()
+
+    # Short 0.5-beat notes with 3 singers -> automatically narrowed to 1 soloist!
+    short_plan = parse_director_plan(
+        '{"action":"sing","title":"All Hat","key":"C major",'
+        '"bars":["Pass(0.5) the(0.5) slice(1) kill(0.5) the(0.5) slides(1)"],'
+        '"roles":{"Ada":"lead melody C4-G4","Bea":"high thirds E4-B4","Cal":"low harmony G3-C4"}}',
+        names,
+        fallback_speaker="Bea",
+    )
+    assert list(short_plan.roles.keys()) == ["Ada"]
+
+    # Sustained 2-beat notes -> all 3 choir singers stay active!
+    long_plan = parse_director_plan(
+        '{"action":"sing","title":"All Hat","key":"C major",'
+        '"bars":["All(2) hat(2)","No(2) app(2)"],'
+        '"roles":{"Ada":"lead melody C4-G4","Bea":"high thirds E4-B4","Cal":"low harmony G3-C4"}}',
+        names,
+        fallback_speaker="Bea",
+    )
+    assert list(long_plan.roles.keys()) == ["Ada", "Bea", "Cal"]
+
+    # Solo vs ensemble prompt framing
+    solo_msg = performer_sing_messages(
+        "sys", "Bea", [], title="Roast", key="C major",
+        bar_templates=[[("Built", 1.0), ("no", 1.0), ("app", 2.0)]],
+        role="solo melody", ensemble=False,
+    )[1]["content"]
+    choir_msg = performer_sing_messages(
+        "sys", "Bea", [], title="Roast", key="C major",
+        bar_templates=[[("All", 2.0), ("hat", 2.0)]],
+        role="high thirds", ensemble=True,
+    )[1]["content"]
+    assert "Solo vocal verse" in solo_msg
+    assert "Ensemble choir song" in choir_msg
+
+    # End-to-end: solo verse beat wakes ONLY Bea, then choir hook wakes all 3!
+    called = {"Ada": 0, "Bea": 0, "Cal": 0}
+    step = 0
+
+    async def director_fn(_prov, _m, _t):
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield (
+                '{"action":"sing","title":"All Hat","key":"C major",'
+                '"bars":["Yall(0.5) built(0.5) zero(1) working(1) code(1)"],'
+                '"roles":{"Bea":"solo melody C4-G4","Ada":"off","Cal":"off"}}'
+            )
+        else:
+            yield (
+                '{"action":"sing","title":"All Hat","key":"C major",'
+                '"bars":["All(2) hat(2)","No(2) app(2)"],'
+                '"roles":{"Ada":"lead C4-G4","Bea":"thirds E4-B4","Cal":"low G3-C4"}}'
+            )
+
+    async def make_singer(who: str, note: str):
+        called[who] += 1
+        if step >= 1 and called[who] == 1 and who == "Bea":
+            yield f"[sing bar=1]Yall({note},0.5) built({note},0.5) zero({note},1) working({note},1) code({note},1)[/sing]"
+            return
+        yield f"[sing bar=1]All({note},2) hat({note},2)[/sing] [sing bar=2]No({note},2) app({note},2)[/sing]"
+
+    async def ada(_p, _m, _t):
+        async for c in make_singer("Ada", "E4"):
+            yield c
+
+    async def bea(_p, _m, _t):
+        async for c in make_singer("Bea", "G4"):
+            yield c
+
+    async def cal(_p, _m, _t):
+        async for c in make_singer("Cal", "C4"):
+            yield c
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", bea, tmp_path),
+        _performer("Cal", "Moira", cal, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    chunks = [("You", "Sing a country roast!")]
+
+    await asyncio.wait_for(
+        run_chorus(
+            agents,
+            chunks,
+            director=director,
+            synthesize=lambda _take, _v: _const_wav(0.05, 0.3),
+            play=lambda _w: None,
+            mode="channels",
+            write=lambda _s: None,
+            max_utterances=4,  # 1 solo utterance (Bea) + 3 choir utterances (Ada, Bea, Cal)
+        ),
+        timeout=5,
+    )
+
+    assert called == {"Ada": 1, "Bea": 2, "Cal": 1}
+    assert [s for s, _ in chunks] == ["You", "Bea", "Ada", "Bea", "Cal"]
+
 

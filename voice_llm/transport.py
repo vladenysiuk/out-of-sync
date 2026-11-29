@@ -193,6 +193,13 @@ def plan_bar_takes(
     if not parsed:
         return []
 
+    pitched_hz = [note_hz(note) for _syl, note, beats in parsed if beats > 0 and note != "R"]
+    bar_pitch_mul = (
+        0.5
+        if pitched_hz and max(pitched_hz) > 370.0 and min(pitched_hz) * 0.5 >= 110.0
+        else 1.0
+    )
+
     planned: list[tuple[Take, str]] = []
     cum_beats = 0.0
     prev_samples = 0
@@ -214,7 +221,7 @@ def plan_bar_takes(
                 (
                     Take(
                         syllable,
-                        pitch_ratio(note_hz(note)),
+                        pitch_ratio(note_hz(note) * bar_pitch_mul),
                         exact_seconds,
                         style="sing",
                         ensemble=ensemble,

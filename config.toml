@@ -49,7 +49,7 @@ enabled = false
 model = "nemo-parakeet-tdt-0.6b-v2"
 quantization = "int8"
 vad_threshold = 0.55
-silence_ms = 1000
+silence_ms = 500
 # macOS VoiceProcessingIO removes this machine's speakers and steady room noise
 # from the microphone. Set voice_processing = false to use the raw microphone.
 voice_processing = true

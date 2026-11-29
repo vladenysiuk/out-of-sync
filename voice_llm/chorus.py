@@ -27,6 +27,7 @@ from voice_llm.listen import (
 )
 from voice_llm.markup import parse_rap, parse_sing
 from voice_llm.motions import MotionCue, motion_prompt, schedule_stage_motion
+from voice_llm.places import PlaceCue, place_prompt, schedule_stage_place
 from voice_llm.props import PROP_PROMPT, PropMove, schedule_stage_prop
 from voice_llm.provider import cheaper_inference, load_api_key
 from voice_llm.session import Session
@@ -114,6 +115,8 @@ def identity_prompt(base: str, name: str, names: list[str]) -> str:
         + PROP_PROMPT
         + "\n"
         + motion_prompt()
+        + "\n"
+        + place_prompt()
     )
     return base.rstrip() + "\n\n" + line
 
@@ -227,7 +230,7 @@ def present_cue(
 
 def takes_for(segment: Segment) -> list[Take]:
     """Takes to synthesize for one speech, rap, or sing segment."""
-    if segment.kind in ("note", "control", "prop", "motion"):
+    if segment.kind in ("note", "control", "prop", "motion", "place"):
         return []
     if segment.kind == "sing":
         notes = parse_sing(segment.text)
@@ -686,6 +689,8 @@ async def _generate_text(
                 utterance.work.put_nowait(segment.prop)
             if segment.kind == "motion" and segment.motion is not None:
                 utterance.work.put_nowait(segment.motion)
+            if segment.kind == "place" and segment.place is not None:
+                utterance.work.put_nowait(segment.place)
         write("\n")
         text = markup_from_segments(segments)
         if text:
@@ -716,7 +721,7 @@ async def _synthesize(voice: str, utterance: Utterance, synthesize: Synthesize) 
             item = await utterance.work.get()
             if item is None:
                 return
-            if isinstance(item, (PropMove, MotionCue)):
+            if isinstance(item, (PropMove, MotionCue, PlaceCue)):
                 utterance.cues.put_nowait(item)
                 await utterance.clips.put(b"")
                 continue
@@ -754,6 +759,9 @@ async def _play_utterance(
                 if isinstance(cue, MotionCue):
                     schedule_stage_motion(stage, mixer, utterance.speaker, cue)
                     continue
+                if isinstance(cue, PlaceCue):
+                    schedule_stage_place(stage, mixer, utterance.speaker, cue)
+                    continue
                 present_cue(stage, mixer, utterance.speaker, cue, clip)
                 events.append(mixer.enqueue_wav(utterance.speaker, clip))
             if events:
@@ -777,6 +785,9 @@ async def _play_utterance(
                 continue
             if isinstance(cue, MotionCue):
                 schedule_stage_motion(stage, None, utterance.speaker, cue)
+                continue
+            if isinstance(cue, PlaceCue):
+                schedule_stage_place(stage, None, utterance.speaker, cue)
                 continue
             present_cue(stage, None, utterance.speaker, cue, clip)
             await asyncio.to_thread(play, clip)

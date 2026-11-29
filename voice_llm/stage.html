@@ -43,9 +43,18 @@
       font-weight: 500;
     }
     #stage-slot {
+      position: relative;
       flex: 1 1 auto;
       min-height: 0;
       margin: 0 16px 16px;
+    }
+    #nyan {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 3;
     }
     #stage {
       display: block;
@@ -181,6 +190,7 @@
   <div id="wardrobe"></div>
   <div id="stage-slot">
     <canvas id="stage" aria-label="Chorus faces"></canvas>
+    <canvas id="nyan" hidden aria-hidden="true"></canvas>
   </div>
   <div id="plates"></div>
   <div id="pip" hidden>
@@ -238,6 +248,69 @@
     const rim = new THREE.DirectionalLight(0xffd7a1, 0.85);
     rim.position.set(0.2, 2.2, -2.6);
     scene.add(rim);
+
+    const backdrop = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        toneMapped: false,
+        side: THREE.DoubleSide,
+      })
+    );
+    backdrop.name = "backdrop";
+    backdrop.visible = false;
+    backdrop.frustumCulled = false;
+    scene.add(backdrop);
+    const backdropLook = new THREE.Vector3();
+    let backdropUrl = "";
+    const textureLoader = new THREE.TextureLoader();
+
+    function fitBackdrop() {
+      if (!backdrop.visible) return;
+      camera.getWorldDirection(backdropLook);
+      const distance = camera.position.distanceTo(controls.target) + 4.5;
+      backdrop.position.copy(camera.position).addScaledVector(backdropLook, distance);
+      backdrop.lookAt(camera.position);
+      const vFov = THREE.MathUtils.degToRad(camera.fov);
+      const viewHeight = 2 * Math.tan(vFov / 2) * distance;
+      const viewWidth = viewHeight * camera.aspect;
+      const image = backdrop.material.map && backdrop.material.map.image;
+      const imageAspect = image && image.width && image.height ? image.width / image.height : camera.aspect;
+      const planeW = imageAspect > camera.aspect ? viewHeight * imageAspect : viewWidth;
+      const planeH = imageAspect > camera.aspect ? viewHeight : viewWidth / imageAspect;
+      backdrop.scale.set(planeW * 1.02, planeH * 1.02, 1);
+    }
+
+    function syncPlace(snapshot) {
+      const place = (snapshot && snapshot.place) || {};
+      const url = place.url || "";
+      if (url === backdropUrl) {
+        backdrop.visible = Boolean(url);
+        return;
+      }
+      backdropUrl = url;
+      const previous = backdrop.material.map;
+      backdrop.material.map = null;
+      backdrop.material.needsUpdate = true;
+      if (previous) previous.dispose();
+      if (!url) {
+        backdrop.visible = false;
+        renderer.setClearColor(0x14161c, 1);
+        return;
+      }
+      textureLoader.load(url, function (texture) {
+        if (backdropUrl !== url) {
+          texture.dispose();
+          return;
+        }
+        texture.colorSpace = THREE.SRGBColorSpace;
+        if (backdrop.material.map) backdrop.material.map.dispose();
+        backdrop.material.map = texture;
+        backdrop.material.needsUpdate = true;
+        backdrop.visible = true;
+        fitBackdrop();
+      });
+    }
 
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
@@ -319,7 +392,11 @@
           : head.viseme;
         return head.name + " " + action + mood;
       }).join(" · ");
-      return snapshot.user_text ? "You: “" + snapshot.user_text + "” · " + singers : singers;
+      const where = snapshot.place && snapshot.place.id && snapshot.place.id !== "studio"
+        ? snapshot.place.label + " · "
+        : "";
+      const lead = snapshot.user_text ? "You: “" + snapshot.user_text + "” · " : "";
+      return lead + where + singers;
     }
 
     let notesKey = "";
@@ -964,20 +1041,195 @@
       return pending;
     }
 
+    const nyanCanvas = document.getElementById("nyan");
+    const nyanCtx = nyanCanvas.getContext("2d");
+    const nyanFlyers = [];
+    let lastEffectToken = 0;
+    const NYAN_COLORS = ["#ff5a5a", "#ff9a2e", "#ffe14a", "#49c96a", "#4aa3ff", "#b06bff"];
+    const NYAN_W = 66;
+    const NYAN_H = 44;
+    const nyanSheets = [null, null];
+
+    function nyanPixelSheet(frame) {
+      const index = frame ? 1 : 0;
+      if (nyanSheets[index]) return nyanSheets[index];
+      const sheet = document.createElement("canvas");
+      sheet.width = NYAN_W;
+      sheet.height = NYAN_H;
+      const pen = sheet.getContext("2d");
+      const ink = "#1a1a1a";
+      const fur = "#8e8e8e";
+      const crust = "#f0c56e";
+      const frost = "#f7b4d6";
+      const sprinkle = "#ee6d96";
+      const blush = "#ff9cba";
+      function block(x, y, w, h, color) {
+        pen.fillStyle = color;
+        pen.fillRect(x, y, w, h);
+      }
+      function rounded(x, y, w, h, color) {
+        for (let row = 0; row < h; row += 1) {
+          const inset = row === 0 || row === h - 1 ? 2 : (row === 1 || row === h - 2 ? 1 : 0);
+          block(x + inset, y + row, w - inset * 2, 1, color);
+        }
+      }
+      function ear(x, y) {
+        for (let row = 0; row < 9; row += 1) {
+          const w = row + 1;
+          const left = x + Math.floor((9 - w) / 2);
+          block(left, y + row, w, 1, ink);
+          if (row > 1) block(left + 1, y + row, w - 2, 1, fur);
+        }
+        block(x + 3, y + 5, 2, 3, blush);
+      }
+      function paw(x, y) {
+        rounded(x, y, 10, 8, ink);
+        rounded(x + 1, y + 1, 8, 6, fur);
+        block(x + 1, y + 6, 2, 2, ink);
+        block(x + 4, y + 7, 2, 2, ink);
+        block(x + 7, y + 6, 2, 2, ink);
+      }
+      const lift = index ? 2 : 0;
+      const tail = [
+        [0, 3],
+        [0, 5],
+        [1, 7],
+        [3, 9],
+        [6, 11],
+        [9, 13],
+        [12, 14],
+      ];
+      tail.forEach(function (span, row) {
+        const y = 16 + row - lift;
+        block(span[0], y, span[1], 1, ink);
+        if (span[1] > 3) block(span[0] + 1, y, span[1] - 2, 1, fur);
+      });
+      rounded(16, 10, 32, 22, ink);
+      rounded(18, 12, 28, 18, crust);
+      rounded(20, 14, 24, 14, frost);
+      [[22, 16], [28, 20], [34, 16], [25, 22], [31, 18], [37, 21]].forEach(function (dot) {
+        block(dot[0], dot[1], 2, 2, sprinkle);
+      });
+      const step = index ? 2 : 0;
+      paw(20 + step, 29);
+      paw(34 - step, 29);
+      rounded(40, 8, 24, 24, ink);
+      rounded(42, 10, 20, 20, fur);
+      ear(43, 0);
+      ear(54, 0);
+      rounded(44, 16, 6, 6, "#fbfbfb");
+      rounded(54, 16, 6, 6, "#fbfbfb");
+      block(47, 18, 2, 3, ink);
+      block(57, 18, 2, 3, ink);
+      block(43, 24, 4, 3, blush);
+      block(57, 24, 4, 3, blush);
+      block(47, 27, 1, 1, ink);
+      block(48, 28, 1, 1, ink);
+      block(49, 28, 6, 1, ink);
+      block(55, 28, 1, 1, ink);
+      block(56, 27, 1, 1, ink);
+      nyanSheets[index] = sheet;
+      return sheet;
+    }
+
+    function drawNyanSprite(ctx, x, y, scale, reverse, frame) {
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      ctx.translate(x, y);
+      if (reverse) {
+        ctx.translate(NYAN_W * scale, 0);
+        ctx.scale(-scale, scale);
+      } else {
+        ctx.scale(scale, scale);
+      }
+      ctx.drawImage(nyanPixelSheet(frame), 0, 0);
+      ctx.restore();
+    }
+
+    function flyNyan(speed) {
+      const rate = Number(speed);
+      const pace = Number.isFinite(rate) && rate !== 0 && Math.abs(rate) <= 4 ? Math.abs(rate) : 1;
+      nyanCanvas.hidden = false;
+      nyanFlyers.push({
+        start: performance.now(),
+        duration: 4200 / pace,
+        reverse: Math.random() < 0.5,
+        lane: Math.random(),
+      });
+    }
+
+    function playScreenEffect(order) {
+      if (!order || order.token == null || order.token === lastEffectToken) return;
+      lastEffectToken = order.token;
+      if (order.id === "nyancat") flyNyan(order.speed);
+    }
+
+    function tickNyan(now) {
+      if (!nyanFlyers.length) return;
+      const width = Math.max(1, nyanCanvas.clientWidth);
+      const height = Math.max(1, nyanCanvas.clientHeight);
+      const dpr = window.devicePixelRatio || 1;
+      const pixelWidth = Math.round(width * dpr);
+      const pixelHeight = Math.round(height * dpr);
+      if (nyanCanvas.width !== pixelWidth || nyanCanvas.height !== pixelHeight) {
+        nyanCanvas.width = pixelWidth;
+        nyanCanvas.height = pixelHeight;
+      }
+      nyanCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      nyanCtx.clearRect(0, 0, width, height);
+      const scale = Math.max(2, Math.min(4, height / 140));
+      const spriteW = NYAN_W * scale;
+      const spriteH = NYAN_H * scale;
+      for (let index = nyanFlyers.length - 1; index >= 0; index -= 1) {
+        const flyer = nyanFlyers[index];
+        const progress = (now - flyer.start) / flyer.duration;
+        if (progress >= 1) {
+          nyanFlyers.splice(index, 1);
+          continue;
+        }
+        const travel = width + spriteW;
+        const x = flyer.reverse ? width - progress * travel : -spriteW + progress * travel;
+        const y = 6 + flyer.lane * Math.max(0, height - spriteH - 12);
+        const rear = flyer.reverse ? x + (NYAN_W - 14) * scale : x + 14 * scale;
+        const trailX = flyer.reverse ? rear : 0;
+        const trailW = Math.max(0, flyer.reverse ? width - rear : rear);
+        const band = (12 * scale) / NYAN_COLORS.length;
+        const trailTop = y + 13 * scale;
+        NYAN_COLORS.forEach(function (color, stripe) {
+          nyanCtx.globalAlpha = 0.95;
+          nyanCtx.fillStyle = color;
+          nyanCtx.fillRect(trailX, trailTop + stripe * band, trailW, band + 0.5);
+        });
+        nyanCtx.globalAlpha = 1;
+        drawNyanSprite(nyanCtx, x, y, scale, flyer.reverse, Math.floor(now / 180) % 2);
+      }
+      if (!nyanFlyers.length) {
+        nyanCtx.clearRect(0, 0, width, height);
+        nyanCanvas.hidden = true;
+      }
+    }
+
     function syncOrderedMotions(heads) {
       heads.forEach(function (head, index) {
         const order = head.motion;
         const slot = slots[index];
         if (!slot || !order || order.token == null) return;
+        const listed = (state.motions || []).find(function (item) {
+          return item.id === order.id;
+        });
+        if (listed && listed.kind === "effect") {
+          if (slot.serverMotionToken === order.token) return;
+          slot.serverMotionToken = order.token;
+          playScreenEffect(order);
+          wardrobeKey = "";
+          return;
+        }
         if (slot.serverMotionToken === order.token) return;
         slot.serverMotionToken = order.token;
         if (order.id === "rest") {
           stopMotion(slot);
-        } else {
-          const motion = (state.motions || []).find(function (item) {
-            return item.id === order.id && item.url;
-          });
-          if (motion) playMotion(slot, motion);
+        } else if (listed && listed.url) {
+          playMotion(slot, listed, order.speed);
         }
         wardrobeKey = "";
       });
@@ -992,12 +1244,14 @@
       restoreRestPose(slot);
     }
 
-    function playMotion(slot, motion) {
+    function playMotion(slot, motion, speed) {
       if (!slot || !motion || !motion.url) return;
       slot.motionToken = (slot.motionToken || 0) + 1;
       const token = slot.motionToken;
       slot.pendingMotion = motion;
       slot.motionId = motion.id;
+      const rate = Number(speed);
+      const timeScale = Number.isFinite(rate) && rate !== 0 && Math.abs(rate) <= 4 ? rate : 1;
       const vrm = slot.vrm;
       if (!vrm) return;
       loadVrma(motion.url).then(function (animation) {
@@ -1008,6 +1262,8 @@
         slot.mixer = new THREE.AnimationMixer(vrm.scene);
         const action = slot.mixer.clipAction(clip);
         action.setLoop(THREE.LoopRepeat, Infinity);
+        action.timeScale = timeScale;
+        if (timeScale < 0) action.time = clip.duration || 0;
         action.play();
       }).catch(function () {
         if (token !== slot.motionToken) return;
@@ -1928,6 +2184,8 @@
         catalog: propNames(),
         motions: (state.motions || []).map(function (motion) { return [motion.id, motion.url || ""]; }),
         playing: slots.map(function (slot) { return slot.motionId || ""; }),
+        places: (state.places || []).map(function (place) { return [place.id, place.url || ""]; }),
+        here: (state.place && state.place.id) || "studio",
       });
       if (signature === wardrobeKey) return;
       wardrobeKey = signature;
@@ -1971,12 +2229,18 @@
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = motion.label || motion.id;
-        button.setAttribute("aria-pressed", targetPlays(motion.id) ? "true" : "false");
-        if (!singerSelected || !motion.url) button.disabled = true;
-        if (!motion.url) button.title = "Put " + motion.file + " in voice_llm/motions/";
+        const effect = motion.kind === "effect";
+        button.setAttribute("aria-pressed", effect ? "false" : (targetPlays(motion.id) ? "true" : "false"));
+        if (!singerSelected || (!effect && !motion.url)) button.disabled = true;
+        if (effect && !singerSelected) button.title = "Select a singer";
+        else if (!effect && !motion.url) button.title = "Put " + motion.file + " in voice_llm/motions/";
         else if (!singerSelected) button.title = "Select a singer";
         button.addEventListener("click", function () {
-          motionTargets().forEach(function (slot) { playMotion(slot, motion); });
+          if (effect) {
+            flyNyan(1);
+          } else {
+            motionTargets().forEach(function (slot) { playMotion(slot, motion); });
+          }
           wardrobeKey = "";
           layout(Math.max(1, (state.heads || []).length));
           renderWardrobe();
@@ -1997,6 +2261,44 @@
         renderWardrobe();
       });
       wardrobeEl.appendChild(restButton);
+      (state.places || []).forEach(function (place) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = place.label || place.id;
+        const here = state.place && state.place.id === place.id;
+        button.setAttribute("aria-pressed", here ? "true" : "false");
+        if (!place.url) {
+          button.disabled = true;
+          button.title = "Put " + place.file + " in voice_llm/places/";
+        }
+        button.addEventListener("click", function () { postPlace(place.id); });
+        wardrobeEl.appendChild(button);
+      });
+      const studioButton = document.createElement("button");
+      studioButton.type = "button";
+      studioButton.textContent = "Studio";
+      const atStudio = !state.place || state.place.id === "studio";
+      studioButton.setAttribute("aria-pressed", atStudio ? "true" : "false");
+      studioButton.addEventListener("click", function () { postPlace("studio"); });
+      wardrobeEl.appendChild(studioButton);
+    }
+
+    function postPlace(placeId) {
+      fetch("/place", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ place: placeId }),
+      }).then(function (response) {
+        if (!response.ok) return null;
+        return response.json();
+      }).then(function (next) {
+        if (!next) return;
+        state = next;
+        stateAt = performance.now();
+        syncPlace(state);
+        wardrobeKey = "";
+        renderWardrobe();
+      });
     }
 
     pipEl.addEventListener("click", function () { selectTarget("You"); });
@@ -2014,7 +2316,9 @@
       trackVision(dt);
       tickPops(scene, dt);
       tickPops(userRig, dt);
+      tickNyan(now);
       controls.update();
+      fitBackdrop();
       renderer.render(scene, camera);
       if (cameraRunning && !pipEl.hidden) arRenderer.render(arScene, arCamera);
       placePlates();
@@ -2047,6 +2351,7 @@
           stateAt = performance.now();
           syncModels(state.heads || []);
           syncOrderedMotions(state.heads || []);
+          syncPlace(state);
         }
       } catch (err) {
         // Keep the last snapshot if the poll misses a beat.
