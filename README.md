@@ -10,7 +10,16 @@
   <img alt="local speech" src="https://img.shields.io/badge/voices-Piper-111111?style=flat-square">
 </p>
 
+<p align="center">
+  <img src="docs/cambridge.jpg" alt="Ada, Bea, and Cal in wizard hats on the Cambridge river" width="880">
+</p>
+
 Ada, Bea, and Cal share a browser stage. A backstage director writes the next few beats before anyone finishes the current line, so the chorus keeps moving. Speech stays speech. Hooks become notes. Hats change heads. The backdrop can jump from a studio to Cambridge.
+
+<p align="center">
+  <img src="docs/tokyo.jpg" alt="The chorus over Tokyo at night" width="430">
+  <img src="docs/seoul.jpg" alt="The chorus over Seoul, with the webcam in the corner" width="430">
+</p>
 
 ```
 you ── mic or keyboard ──▶ director
@@ -23,6 +32,10 @@ you ── mic or keyboard ──▶ director
                               ▼
                      VRM stage · lips · motion
 ```
+
+<p align="center">
+  <img src="docs/stage.jpg" alt="Stage controls: camera, wardrobe, motions, and backdrops" width="880">
+</p>
 
 ## Run it
 
@@ -68,7 +81,11 @@ Chorus audio is always on. `--mic` only changes how you talk back.
 
 **Travel.** One shared backdrop: Tokyo, Seoul, Taipei, Singapore, Hong Kong, Cambridge river, Cambridge King's, Guangzhou. `studio` clears it.
 
-**See you.** With the camera and gestures on, an open palm, fist, thumbs up, point, peace sign, or ILY arrives as a line they can answer.
+**See you.** With the camera and gestures on, an open palm, fist, thumbs up, point, peace sign, or ILY arrives as a line they can answer. Hats and glasses sit on your face the same way they sit on theirs.
+
+<p align="center">
+  <img src="docs/you.jpg" alt="Webcam mirror with a wizard hat and sunglasses" width="360">
+</p>
 
 Names, voices, models, port, place, and starting props live in `config.toml`. Swap the system prompt with `--system chat` or `--system voice`, or point it at your own text file.
 
