@@ -29,9 +29,21 @@ from pathlib import Path
 from threading import Lock, Timer
 from urllib.parse import urlsplit
 
-HAT_NAMES = ("hat", "top_hat", "beanie", "wizard_hat", "beret")
-EYEWEAR_NAMES = ("glasses", "sunglasses")
-PROP_NAMES = frozenset((*HAT_NAMES, *EYEWEAR_NAMES))
+from voice_llm.props import (
+    EYEWEAR_NAMES,
+    HAT_NAMES,
+    PROP_NAMES,
+    STORAGE_NAME,
+    PropMove,
+    PropSpec,
+    Wardrobe,
+    apply_prop,
+    category_of,
+    craft_from_arguments,
+    move_from_arguments,
+)
+from voice_llm.motions import motion_tool_definitions
+from voice_llm.props import prop_tool_definitions as build_prop_tools
 _PROP_ACTIONS = frozenset({"toggle", "add", "remove", "clear"})
 _USER_PROP_KEYS = frozenset({"you", "me"})
 _ALL_TARGETS = frozenset({"all", "everyone"})
@@ -77,6 +89,22 @@ _BUNDLED_PROPS = ("top_hat", "beret")
 
 _MODEL_ROUTE_RE = re.compile(r"^/models/(\d+)\.vrm$")
 _PROP_MODEL_ROUTE_RE = re.compile(r"^/prop-models/([a-z0-9_]+)\.glb$")
+_MOTION_ROUTE_RE = re.compile(r"^/motions/([A-Za-z0-9_]+)\.vrma$")
+
+# id, button label, filename under voice_llm/motions.
+# The first three ship in the repo. The VRMA_0N files are the free VRoid pack.
+MOTION_CATALOG: tuple[tuple[str, str, str], ...] = (
+    ("idle", "Idle", "idle.vrma"),
+    ("walk", "Walk", "walk.vrma"),
+    ("dance", "Dance", "dance.vrma"),
+    ("show", "Show", "VRMA_01.vrma"),
+    ("wave", "Wave", "VRMA_02.vrma"),
+    ("peace", "Peace", "VRMA_03.vrma"),
+    ("shoot", "Shoot", "VRMA_04.vrma"),
+    ("spin", "Spin", "VRMA_05.vrma"),
+    ("pose", "Pose", "VRMA_06.vrma"),
+    ("squat", "Squat", "VRMA_07.vrma"),
+)
 _VRM_DOWNLOAD_LOCK = Lock()
 _PROP_DOWNLOAD_LOCK = Lock()
 
@@ -204,6 +232,38 @@ def prop_model_urls() -> dict[str, str]:
         if name in PROP_MODEL_CATALOG or name in _BUNDLED_PROPS:
             urls[name] = f"/prop-models/{name}.glb"
     return urls
+
+
+def _motions_dir() -> Path:
+    return Path(__file__).with_name("motions")
+
+
+def motion_catalog() -> list[dict[str, str | None]]:
+    """Button list for body clips. ``url`` is set only when the file is on disk."""
+    folder = _motions_dir()
+    catalog: list[dict[str, str | None]] = []
+    for motion_id, label, filename in MOTION_CATALOG:
+        present = (folder / filename).is_file()
+        catalog.append(
+            {
+                "id": motion_id,
+                "label": label,
+                "file": filename,
+                "url": f"/motions/{filename}" if present else None,
+            }
+        )
+    return catalog
+
+
+def load_motion_bytes(filename: str) -> bytes:
+    """Read one catalogued ``.vrma`` file from ``voice_llm/motions``."""
+    allowed = {item[2] for item in MOTION_CATALOG}
+    if filename not in allowed:
+        raise FileNotFoundError(f"motion {filename!r} was not found")
+    path = _motions_dir() / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"motion {filename!r} was not found")
+    return path.read_bytes()
 
 
 def load_prop_bytes(prop: str, *, cache_dir: Path | None = None) -> bytes:
@@ -374,15 +434,12 @@ def group_props(entries: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
     return grouped
 
 
-def _prop_category(prop: str) -> str:
-    if prop in HAT_NAMES:
-        return "hat"
-    if prop in EYEWEAR_NAMES:
-        return "eyewear"
-    raise ValueError(f"unknown stage prop {prop!r}")
-
-
-def _apply_prop_action(props: Sequence[str], prop: str | None, action: str) -> list[str]:
+def _apply_prop_action(
+    props: Sequence[str],
+    prop: str | None,
+    action: str,
+    custom: Mapping[str, PropSpec] | None = None,
+) -> list[str]:
     """Equip, remove, or clear one accessory slot.
 
     Hats replace other hats, and eyewear replaces other eyewear. ``clear`` with
@@ -392,22 +449,22 @@ def _apply_prop_action(props: Sequence[str], prop: str | None, action: str) -> l
     if action == "clear":
         if prop is None:
             return []
-        category = _prop_category(prop)
-        return [item for item in current if _prop_category(item) != category]
+        category = category_of(prop, custom)
+        return [item for item in current if category_of(item, custom) != category]
     if prop is None or prop not in PROP_NAMES:
         raise ValueError("prop is required" if prop is None else f"unknown stage prop {prop!r}")
     if action == "remove":
         return [item for item in current if item != prop]
     if action == "add":
-        category = _prop_category(prop)
-        kept = [item for item in current if _prop_category(item) != category]
+        category = category_of(prop, custom)
+        kept = [item for item in current if category_of(item, custom) != category]
         kept.append(prop)
         return kept
     if action == "toggle":
         if prop in current:
             return [item for item in current if item != prop]
-        category = _prop_category(prop)
-        kept = [item for item in current if _prop_category(item) != category]
+        category = category_of(prop, custom)
+        kept = [item for item in current if category_of(item, custom) != category]
         kept.append(prop)
         return kept
     raise ValueError(f"unknown prop action {action!r}")
@@ -434,6 +491,8 @@ class _Head:
     singing: bool = False
     generation: int = 0
     timeline: list[_MouthEvent] | None = None
+    motion_id: str | None = None
+    motion_token: int = 0
 
     def __post_init__(self) -> None:
         if self.timeline is None:
@@ -475,6 +534,8 @@ class FaceStage:
         self.sockets = sockets
         self._camera = bool(camera)
         self._user_props = user_props
+        self._storage: list[str] = []
+        self._custom: dict[str, PropSpec] = {}
         self._root = root
         self._vrm_dir = vrm_dir
         self._prop_dir = prop_dir
@@ -487,6 +548,7 @@ class FaceStage:
             for index, name in enumerate(names)
         ]
         self._lock = Lock()
+        self._motion_seq = 0
         self._timers: list[Timer] = []
         self._closed = False
         self._listening = False
@@ -535,6 +597,11 @@ class FaceStage:
                         "timeline": upcoming,
                         "sockets": sockets,
                         "props": list(head.props),
+                        "motion": (
+                            {"id": head.motion_id, "token": head.motion_token}
+                            if head.motion_id and head.motion_token
+                            else None
+                        ),
                     }
                 )
             listening = self._listening
@@ -542,6 +609,8 @@ class FaceStage:
             user_text = self._user_text
             you_props = list(self._user_props)
             camera = self._camera
+            custom_props = {name: spec.as_dict() for name, spec in self._custom.items()}
+            storage = list(self._storage)
             notes = (
                 [
                     {"sender": sender, "target": target, "text": text}
@@ -562,6 +631,9 @@ class FaceStage:
             "camera": camera,
             "prop_catalog": {"hats": list(HAT_NAMES), "eyewear": list(EYEWEAR_NAMES)},
             "prop_models": prop_model_urls(),
+            "motions": motion_catalog(),
+            "custom_props": custom_props,
+            "storage": storage,
         }
 
     def set_listening(self, active: bool, *, user_text: str | None = None) -> None:
@@ -640,6 +712,13 @@ class FaceStage:
             except FileNotFoundError:
                 return 404, "text/plain; charset=utf-8", b"prop model not found"
             return 200, "model/gltf-binary", data
+        motion_match = _MOTION_ROUTE_RE.match(clean)
+        if motion_match is not None:
+            try:
+                data = load_motion_bytes(f"{motion_match.group(1)}.vrma")
+            except FileNotFoundError:
+                return 404, "text/plain; charset=utf-8", b"motion not found"
+            return 200, "model/gltf-binary", data
         return 404, "text/plain; charset=utf-8", b"not found"
 
     def handle_post(self, path: str, body: bytes) -> tuple[int, str, bytes]:
@@ -707,22 +786,28 @@ class FaceStage:
             raise ValueError(f"unknown prop action {action!r}")
         if isinstance(prop, str):
             prop = prop.strip() or None
-        if prop is not None and prop not in PROP_NAMES:
-            raise ValueError(f"unknown stage prop {prop!r}")
         if action_name != "clear" and prop is None:
             raise ValueError("prop is required")
         targets = self._resolve_targets(target)
         with self._lock:
             if self._closed:
                 raise ValueError("stage is closed")
+            if prop is not None and prop not in PROP_NAMES and prop not in self._custom:
+                raise ValueError(f"unknown stage prop {prop!r}")
+            if prop is not None and prop in self._custom and action_name != "clear":
+                return self._relocate_custom_locked(targets, prop, action_name)
             for name in targets:
                 if name == "You":
-                    self._user_props = _apply_prop_action(self._user_props, prop, action_name)
+                    previous = list(self._user_props)
+                    self._user_props = _apply_prop_action(previous, prop, action_name, self._custom)
+                    self._park_custom_locked(previous, self._user_props)
                     continue
                 head = self._head(name)
                 if head is None:
                     raise ValueError(f"unknown stage target {target!r}")
-                head.props = _apply_prop_action(head.props, prop, action_name)
+                previous = list(head.props)
+                head.props = _apply_prop_action(previous, prop, action_name, self._custom)
+                self._park_custom_locked(previous, head.props)
             return self._wardrobe_locked()
 
     def prop_tool_definition(self) -> dict:
@@ -775,6 +860,87 @@ class FaceStage:
         if not isinstance(action, str):
             raise ValueError("action must be a string")
         return self.set_prop(target, prop, action=action)
+
+    def export_wardrobe(self) -> Wardrobe:
+        """Copy the worn props, storage, and crafted recipes."""
+        with self._lock:
+            return self._export_locked()
+
+    def apply_prop(self, move: PropMove) -> dict[str, list[str]]:
+        """Move or craft a prop immediately."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("stage is closed")
+            updated = apply_prop(self._export_locked(), move, [head.name for head in self._heads])
+            self._install_locked(updated)
+            return self._wardrobe_locked()
+
+    def schedule_prop(self, move: PropMove, *, delay: float) -> None:
+        """Apply ``move`` after ``delay`` seconds, in step with queued speech."""
+
+        def fire() -> None:
+            try:
+                self.apply_prop(move)
+            except ValueError:
+                return
+
+        self._arm(max(0.0, delay), fire)
+
+    def schedule_motion(self, target: str, motion: str, *, delay: float) -> None:
+        """Play ``motion`` on ``target`` after ``delay`` seconds, in step with speech."""
+
+        def fire() -> None:
+            try:
+                self._apply_motion(target, motion)
+            except ValueError:
+                return
+
+        self._arm(max(0.0, delay), fire)
+
+    def _apply_motion(self, target: str, motion: str) -> None:
+        from voice_llm.motions import REST_MOTION, available_motion_ids
+
+        cleaned = motion.strip().lower()
+        if cleaned == REST_MOTION:
+            canonical = REST_MOTION
+        else:
+            canonical = next(
+                (motion_id for motion_id in available_motion_ids() if motion_id.lower() == cleaned),
+                None,
+            )
+            if canonical is None:
+                raise ValueError(f"unknown stage motion {motion!r}")
+        who = target.strip()
+        with self._lock:
+            if self._closed:
+                raise ValueError("stage is closed")
+            names = [head.name for head in self._heads]
+            if who.casefold() == "all":
+                chosen = set(names)
+            else:
+                match = next((name for name in names if name.casefold() == who.casefold()), None)
+                if match is None:
+                    raise ValueError(f"unknown motion target {target!r}")
+                chosen = {match}
+            self._motion_seq += 1
+            token = self._motion_seq
+            for head in self._heads:
+                if head.name in chosen:
+                    head.motion_id = canonical
+                    head.motion_token = token
+
+    def prop_tool_definitions(self) -> list[dict]:
+        """Tool schemas for moving props, crafting props, and playing body motions."""
+        names = [head.name for head in self._heads]
+        return [*build_prop_tools(names), *motion_tool_definitions(names)]
+
+    def call_move_tool(self, arguments: Mapping[str, object]) -> dict[str, list[str]]:
+        """Run a ``move_stage_prop`` tool call."""
+        return self.apply_prop(move_from_arguments(arguments))
+
+    def call_craft_tool(self, arguments: Mapping[str, object]) -> dict[str, list[str]]:
+        """Run a ``craft_stage_prop`` tool call."""
+        return self.apply_prop(craft_from_arguments(arguments))
 
     def show(self, name: str, cue: FaceCue, *, delay: float, duration: float) -> None:
         """Show ``cue`` on ``name`` after ``delay`` seconds, then return to rest."""
@@ -951,6 +1117,69 @@ class FaceStage:
         for head in self._heads:
             wardrobe[head.name] = list(head.props)
         return wardrobe
+
+    def _export_locked(self) -> Wardrobe:
+        worn = {"You": list(self._user_props)}
+        for head in self._heads:
+            worn[head.name] = list(head.props)
+        return Wardrobe(worn, list(self._storage), dict(self._custom))
+
+    def _install_locked(self, wardrobe: Wardrobe) -> None:
+        self._user_props = list(wardrobe.worn.get("You", []))
+        for head in self._heads:
+            head.props = list(wardrobe.worn.get(head.name, []))
+        self._storage = list(wardrobe.storage)
+        self._custom = dict(wardrobe.custom)
+
+    def _holder_locked(self, prop: str) -> str | None:
+        if prop in self._user_props:
+            return "You"
+        for head in self._heads:
+            if prop in head.props:
+                return head.name
+        return None
+
+    def _park_custom_locked(self, previous: Sequence[str], current: Sequence[str]) -> None:
+        """Return unique crafted props to storage when a slot change takes them off."""
+        for item in previous:
+            if item in current or item not in self._custom:
+                continue
+            if item in self._storage or self._holder_locked(item) is not None:
+                continue
+            self._storage.append(item)
+
+    def _relocate_custom_locked(
+        self,
+        targets: Sequence[str],
+        prop: str,
+        action: str,
+    ) -> dict[str, list[str]]:
+        if len(targets) != 1:
+            raise ValueError("custom props can only move to one person")
+        dest = targets[0]
+        holder = self._holder_locked(prop)
+        names = [head.name for head in self._heads]
+        if action == "remove" or (action == "toggle" and holder == dest):
+            if holder is None:
+                return self._wardrobe_locked()
+            updated = apply_prop(
+                self._export_locked(),
+                PropMove("move", prop, holder, STORAGE_NAME),
+                names,
+            )
+        else:
+            if holder is None and prop not in self._storage:
+                self._storage.append(prop)
+            source = holder or STORAGE_NAME
+            if source == dest:
+                return self._wardrobe_locked()
+            updated = apply_prop(
+                self._export_locked(),
+                PropMove("move", prop, source, dest),
+                names,
+            )
+        self._install_locked(updated)
+        return self._wardrobe_locked()
 
     def _apply(self, name: str, cue: FaceCue) -> int | None:
         with self._lock:

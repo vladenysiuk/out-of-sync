@@ -6,6 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from voice_llm.motions import motion_prompt
+from voice_llm.props import PROP_PROMPT
+
 ChannelStateKind = Literal["idle", "starting", "speaking", "singing", "rapping"]
 
 _VOCAL_LANES: tuple[tuple[str, str], ...] = (
@@ -183,7 +186,10 @@ def performer_identity_prompt(base: str, name: str, names: Sequence[str]) -> str
         f"You are {name}. {who}"
         f"When singing together, your natural vocal register is {lane_role} ({lane_range}). "
         f"Speak and sing strictly in character as {name}—never include your name prefix or "
-        "backstage jargon, and follow any stage cue or song sheet cleanly."
+        "backstage jargon, and follow any stage cue or song sheet cleanly.\n"
+        + PROP_PROMPT
+        + "\n"
+        + motion_prompt()
     )
     return base.rstrip() + "\n\n" + rules
 
@@ -217,7 +223,10 @@ def channel_identity_prompt(base: str, name: str, names: Sequence[str]) -> str:
         "you stop talking instead of talking over them.\n"
         "- Multi-part songs: Coordinate key, 4-beat bars, lyrics, and roles compactly in [note] first (avoid "
         "writing full note tags inside [note]), then perform with [sing bar=1]...[/sing] [sing bar=2]...[/sing] "
-        "where each bar totals 4 beats using word(Note,beats) and rests _(R,beats)."
+        "where each bar totals 4 beats using word(Note,beats) and rests _(R,beats).\n"
+        + PROP_PROMPT
+        + "\n"
+        + motion_prompt()
     )
     return base.rstrip() + "\n\n" + rules
 
@@ -243,6 +252,7 @@ def channel_turn_messages(
     allow_idle: bool = True,
     addressed: bool = False,
     active_song_bar: int | None = None,
+    wardrobe: str = "",
 ) -> list[dict[str, str]]:
     """Build ``[system, user]`` messages with separated public history, private notes, and live channels."""
     sections: list[str] = []
@@ -264,6 +274,9 @@ def channel_turn_messages(
         if active_song_bar is not None:
             chan_lines.append(f"Song transport active: bar {active_song_bar} (4 beats/bar)")
         sections.append("[Live Channels]\n" + "\n".join(chan_lines))
+
+    if wardrobe:
+        sections.append("[Wardrobe]\n" + wardrobe)
 
     peer_views = [view for view in channels if view.name != name]
     active_spoken = sum(

@@ -103,6 +103,10 @@
       border-color: #7fd1ae;
       color: #e8fff4;
     }
+    #wardrobe button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
     #pip {
       position: absolute;
       right: 20px;
@@ -164,6 +168,7 @@
       "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
       "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
       "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.4.5/lib/three-vrm.module.min.js",
+      "@pixiv/three-vrm-animation": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm-animation@3.4.5/lib/three-vrm-animation.module.min.js",
       "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs"
     }
   }
@@ -192,6 +197,7 @@
     import { OrbitControls } from "three/addons/controls/OrbitControls.js";
     import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
     import { VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
+    import { createVRMAnimationClip, VRMAnimationLoaderPlugin } from "@pixiv/three-vrm-animation";
 
     const EYE_LINE = 1.35;
     const SPACING = 0.92;
@@ -235,11 +241,13 @@
 
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
+    loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
 
     let state = { heads: [] };
     let stateAt = performance.now();
     let fitted = false;
     let fitCount = -1;
+    let fitMode = "face";
     let selectedTarget = "You";
     const slots = [];
 
@@ -337,20 +345,42 @@
       });
     }
 
-    function layout(count) {
+    function anyMotion() {
+      return slots.some(function (slot) { return !!slot.motionId; });
+    }
+
+    function stageFrame(count, mode) {
       const aspect = Math.max(0.6, camera.aspect || 1.6);
       const halfWidth = (Math.max(count, 1) - 1) * SPACING / 2 + 0.58;
       const vFov = THREE.MathUtils.degToRad(camera.fov);
       const distance = (halfWidth / aspect) / Math.tan(vFov / 2);
-      const z = Math.max(1.05, distance * 1.05);
-      if (!fitted || fitCount !== count) {
-        camera.position.set(0, EYE_LINE - 0.04, z);
-        controls.target.set(0, EYE_LINE - 0.12, 0);
-        homeCamera.copy(camera.position);
-        homeTarget.copy(controls.target);
+      let z = Math.max(1.05, distance * 1.05);
+      if (mode === "body") {
+        const bodyDistance = 1.05 / Math.tan(vFov / 2);
+        z = Math.max(z, bodyDistance);
+        return {
+          position: new THREE.Vector3(0, 0.9, z),
+          target: new THREE.Vector3(0, 0.85, 0),
+        };
+      }
+      return {
+        position: new THREE.Vector3(0, EYE_LINE - 0.04, z),
+        target: new THREE.Vector3(0, EYE_LINE - 0.12, 0),
+      };
+    }
+
+    function layout(count) {
+      const mode = anyMotion() ? "body" : "face";
+      if (!fitted || fitCount !== count || fitMode !== mode) {
+        const frame = stageFrame(count, mode);
+        camera.position.copy(frame.position);
+        controls.target.copy(frame.target);
+        homeCamera.copy(frame.position);
+        homeTarget.copy(frame.target);
         controls.update();
         fitted = true;
         fitCount = count;
+        fitMode = mode;
       }
     }
 
@@ -393,6 +423,11 @@
           headX: 0,
           headZ: 0,
           neckX: 0,
+          motionId: "",
+          pendingMotion: null,
+          motionToken: 0,
+          mixer: null,
+          restPose: null,
         });
       }
       slots.forEach(function (slot, index) {
@@ -716,15 +751,96 @@
       });
     }
 
+    function partMesh(part) {
+      let geometry;
+      if (part.shape === "sphere") geometry = new THREE.SphereGeometry(0.5, 18, 12);
+      else if (part.shape === "cone") geometry = new THREE.ConeGeometry(0.5, 1, 20);
+      else if (part.shape === "cylinder") geometry = new THREE.CylinderGeometry(0.5, 0.5, 1, 20);
+      else if (part.shape === "torus") geometry = new THREE.TorusGeometry(0.5, 0.12, 8, 20);
+      else geometry = new THREE.BoxGeometry(1, 1, 1);
+      const mesh = new THREE.Mesh(geometry, toonMaterial(part.color || "#e2c56a"));
+      const scale = part.scale || [0.1, 0.1, 0.1];
+      const pos = part.pos || [0, 0, 0];
+      const rot = part.rot || [0, 0, 0];
+      mesh.scale.set(scale[0], scale[1], scale[2]);
+      mesh.position.set(pos[0], pos[1], pos[2]);
+      mesh.rotation.set(rot[0], rot[1], rot[2]);
+      addOutline(mesh);
+      return mesh;
+    }
+
+    function customPropMesh(spec) {
+      const group = new THREE.Group();
+      const pivot = new THREE.Group();
+      group.add(pivot);
+      (spec.parts || []).forEach(function (part) {
+        pivot.add(partMesh(part));
+      });
+      group.userData.propKind = spec.category === "hat" ? "hat" : "eyewear";
+      seatCustomPivot(pivot, spec);
+      return group;
+    }
+
+    // Part coordinates only shape the prop. The pivot puts a hat's brim on the
+    // crown socket and an eyewear or face prop on the nose, same as a GLB.
+    function seatCustomPivot(pivot, spec) {
+      pivot.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(pivot);
+      if (box.isEmpty()) return;
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      if (spec.category === "hat") {
+        pivot.position.set(-center.x, -box.min.y - 0.10, -center.z);
+      } else if (spec.category === "eyewear") {
+        const opticalY = box.min.y + size.y * 0.52;
+        const frameZ = box.max.z - size.z * 0.08;
+        pivot.position.set(-center.x, -opticalY, -frameZ);
+      } else {
+        pivot.position.set(-center.x, -center.y, -box.max.z);
+      }
+    }
+
+    function placeCustomProp(object, spec, sockets, hairLift) {
+      if (spec.category === "hat") {
+        const crown = sockets.crown || [0, 0.55, -0.32];
+        object.position.set(crown[0], crown[1] + (hairLift || 0), crown[2]);
+        object.rotation.set(-0.10, 0, 0);
+      } else {
+        const bridge = sockets.nose_bridge || [0, 0, 0];
+        object.position.set(bridge[0], bridge[1], (bridge[2] || 0) + 0.03);
+        object.rotation.set(0, 0, 0);
+      }
+    }
+
+    function tickPops(root, dt) {
+      root.traverse(function (child) {
+        if (!child.userData || child.userData.pop == null) return;
+        child.userData.pop = Math.min(1, child.userData.pop + dt / 0.18);
+        const eased = 1 - Math.pow(1 - child.userData.pop, 3);
+        child.scale.setScalar(Math.max(0.02, eased));
+        if (child.userData.pop >= 1) {
+          child.scale.setScalar(1);
+          delete child.userData.pop;
+        }
+      });
+    }
+
     function rebuildProps(slot, head, tint) {
       const rig = slot.rig;
       if (!rig) return;
       const props = head.props || [];
       const sockets = head.sockets || {};
+      const customProps = state.custom_props || {};
       const modelKey = props.map(function (prop) {
         return propModelUrl(prop) ? "1" : "0";
       }).join("");
-      const key = props.join("|") + ":" + (rig.userData.hairLift || 0).toFixed(3) + ":" + socketStamp(sockets) + ":" + modelKey;
+      const recipe = props.map(function (prop) {
+        const spec = customProps[prop];
+        return spec ? JSON.stringify(spec.parts || []) : "";
+      }).join("~");
+      const key = props.join("|") + ":" + (rig.userData.hairLift || 0).toFixed(3) + ":" + socketStamp(sockets) + ":" + modelKey + ":" + recipe;
       if (key === slot.propsKey) return;
       slot.propsKey = key;
       slot.propEpoch = (slot.propEpoch || 0) + 1;
@@ -736,13 +852,23 @@
         : PALETTE[((colorIndex % PALETTE.length) + PALETTE.length) % PALETTE.length];
       props.forEach(function (prop) {
         let standIn = null;
+        const custom = customProps[prop];
+        if (custom) {
+          standIn = customPropMesh(custom);
+          placeCustomProp(standIn, custom, sockets, rig.userData.hairLift || 0);
+          standIn.userData.pop = 0.001;
+          rig.add(standIn);
+          return;
+        }
         if (HAT_NAMES.indexOf(prop) >= 0) {
           standIn = hatMesh(prop, color);
           const crown = sockets.crown || [0, 0.55, -0.32];
           standIn.position.set(crown[0], crown[1] + (rig.userData.hairLift || 0), crown[2]);
+          standIn.userData.pop = 0.001;
           rig.add(standIn);
         } else if (EYEWEAR_NAMES.indexOf(prop) >= 0) {
           standIn = eyewearMesh(prop, sockets);
+          standIn.userData.pop = 0.001;
           rig.add(standIn);
         }
         if (!standIn || !propModelUrl(prop)) return;
@@ -751,6 +877,7 @@
           if (!template || slot.propEpoch !== epoch || !slot.rig) return;
           const clone = template.clone(true);
           placeFittedProp(clone, worn, sockets, rig.userData.hairLift || 0);
+          clone.userData.pop = 0.001;
           if (standIn.parent === rig) {
             rig.remove(standIn);
             disposeObject(standIn);
@@ -768,11 +895,153 @@
       if (message) statusEl.textContent = message;
     }
 
+    const POSE_BONES = [
+      "hips", "spine", "chest", "upperChest", "neck", "head",
+      "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand",
+      "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand",
+      "leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes",
+      "rightUpperLeg", "rightLowerLeg", "rightFoot", "rightToes",
+    ];
+    const vrmaLoads = new Map();
+
+    function prepareMotionClip(clip, metaVersion) {
+      const tracks = [];
+      const source = clip.tracks || [];
+      for (let index = 0; index < source.length; index += 1) {
+        const track = source[index];
+        const name = track.name || "";
+        if (/lookAt/i.test(name)) continue;
+        if (!name.endsWith(".quaternion")) continue;
+        if (metaVersion === "0" && track.values) {
+          const values = track.values;
+          for (let cursor = 0; cursor < values.length; cursor += 2) values[cursor] = -values[cursor];
+        }
+        tracks.push(track);
+      }
+      clip.tracks = tracks;
+      return clip;
+    }
+
+    function captureRestPose(vrm) {
+      const pose = [];
+      POSE_BONES.forEach(function (name) {
+        const node = bone(vrm, name, false);
+        if (!node) return;
+        pose.push({
+          node: node,
+          position: node.position.clone(),
+          quaternion: node.quaternion.clone(),
+        });
+      });
+      return pose;
+    }
+
+    function restoreRestPose(slot) {
+      (slot.restPose || []).forEach(function (item) {
+        item.node.position.copy(item.position);
+        item.node.quaternion.copy(item.quaternion);
+      });
+    }
+
+    function loadVrma(url) {
+      const cached = vrmaLoads.get(url);
+      if (cached) return cached;
+      const pending = new Promise(function (resolve, reject) {
+        loader.load(url, function (gltf) {
+          const clips = gltf.userData && gltf.userData.vrmAnimations;
+          if (!clips || !clips.length) {
+            vrmaLoads.delete(url);
+            reject(new Error("That file has no VRM animation."));
+            return;
+          }
+          resolve(clips[0]);
+        }, undefined, function () {
+          vrmaLoads.delete(url);
+          reject(new Error("Could not load that motion."));
+        });
+      });
+      vrmaLoads.set(url, pending);
+      return pending;
+    }
+
+    function syncOrderedMotions(heads) {
+      heads.forEach(function (head, index) {
+        const order = head.motion;
+        const slot = slots[index];
+        if (!slot || !order || order.token == null) return;
+        if (slot.serverMotionToken === order.token) return;
+        slot.serverMotionToken = order.token;
+        if (order.id === "rest") {
+          stopMotion(slot);
+        } else {
+          const motion = (state.motions || []).find(function (item) {
+            return item.id === order.id && item.url;
+          });
+          if (motion) playMotion(slot, motion);
+        }
+        wardrobeKey = "";
+      });
+    }
+
+    function stopMotion(slot) {
+      if (!slot) return;
+      slot.motionToken = (slot.motionToken || 0) + 1;
+      slot.pendingMotion = null;
+      slot.motionId = "";
+      if (slot.mixer) slot.mixer.stopAllAction();
+      restoreRestPose(slot);
+    }
+
+    function playMotion(slot, motion) {
+      if (!slot || !motion || !motion.url) return;
+      slot.motionToken = (slot.motionToken || 0) + 1;
+      const token = slot.motionToken;
+      slot.pendingMotion = motion;
+      slot.motionId = motion.id;
+      const vrm = slot.vrm;
+      if (!vrm) return;
+      loadVrma(motion.url).then(function (animation) {
+        if (token !== slot.motionToken || slot.vrm !== vrm) return;
+        const metaVersion = vrm.meta && vrm.meta.metaVersion;
+        const clip = prepareMotionClip(createVRMAnimationClip(animation, vrm), metaVersion);
+        restoreRestPose(slot);
+        slot.mixer = new THREE.AnimationMixer(vrm.scene);
+        const action = slot.mixer.clipAction(clip);
+        action.setLoop(THREE.LoopRepeat, Infinity);
+        action.play();
+      }).catch(function () {
+        if (token !== slot.motionToken) return;
+        slot.motionId = "";
+        slot.pendingMotion = null;
+        statusEl.textContent = "Could not play " + (motion.label || "that motion") + ".";
+        wardrobeKey = "";
+        renderWardrobe();
+      });
+    }
+
+    function motionTargets() {
+      const heads = state.heads || [];
+      if (selectedTarget === "all") {
+        return slots.filter(function (slot, index) { return index < heads.length; });
+      }
+      const index = heads.findIndex(function (head) { return head.name === selectedTarget; });
+      return index >= 0 && slots[index] ? [slots[index]] : [];
+    }
+
+    function targetPlays(motionId) {
+      const targets = motionTargets();
+      return targets.length > 0 && targets.every(function (slot) { return slot.motionId === motionId; });
+    }
+
     function loadModel(slot, url) {
       slot.generation += 1;
       const generation = slot.generation;
       slot.url = url;
       slot.propsKey = "";
+      slot.motionToken = (slot.motionToken || 0) + 1;
+      slot.motionId = "";
+      slot.mixer = null;
+      slot.restPose = null;
       if (slot.vrm) {
         slot.group.remove(slot.vrm.scene);
         disposeObject(slot.vrm.scene);
@@ -805,10 +1074,12 @@
         }
         relaxArms(vrm);
         slot.vrm = vrm;
+        slot.restPose = captureRestPose(vrm);
         slot.rig = attachRig(slot, vrm);
         slot.fallback.visible = false;
         const head = (state.heads || [])[slots.indexOf(slot)];
         if (head) rebuildProps(slot, head);
+        if (slot.pendingMotion) playMotion(slot, slot.pendingMotion);
       }, undefined, function () {
         if (generation !== slot.generation) return;
         showFallback(slot, "Could not load a VRM avatar. Showing a stand-in.");
@@ -862,6 +1133,7 @@
       slot.halo.material.opacity = damp(slot.halo.material.opacity, singing ? 0.28 : 0.0, 6, dt);
       const vrm = slot.vrm;
       if (!vrm) return;
+      if (slot.mixer && slot.motionId) slot.mixer.update(dt);
       const current = mouthAt(head, now);
       const viseme = current.viseme || "rest";
       const opening = current.weight == null ? 1 : current.weight;
@@ -911,13 +1183,15 @@
       slot.headX = damp(slot.headX, nod, 5, dt);
       slot.headZ = damp(slot.headZ, sway, 4, dt);
       slot.neckX = damp(slot.neckX, nod * 0.45, 4, dt);
-      const headBone = bone(vrm, "head", false);
-      const neckBone = bone(vrm, "neck", false);
-      if (headBone) {
-        headBone.rotation.x = slot.headX;
-        headBone.rotation.z = slot.headZ;
+      if (!slot.motionId) {
+        const headBone = bone(vrm, "head", false);
+        const neckBone = bone(vrm, "neck", false);
+        if (headBone) {
+          headBone.rotation.x = slot.headX;
+          headBone.rotation.z = slot.headZ;
+        }
+        if (neckBone) neckBone.rotation.x = slot.neckX;
       }
-      if (neckBone) neckBone.rotation.x = slot.neckX;
       vrm.update(dt);
     }
 
@@ -1593,7 +1867,7 @@
       const catalog = state.prop_catalog || {};
       const hats = catalog.hats || HAT_NAMES;
       const eyewear = catalog.eyewear || EYEWEAR_NAMES;
-      return hats.concat(eyewear);
+      return hats.concat(eyewear, Object.keys(state.custom_props || {}));
     }
 
     function propsFor(name) {
@@ -1652,6 +1926,8 @@
         you: propsFor("You"),
         heads: (state.heads || []).map(function (head) { return [head.name, head.props || []]; }),
         catalog: propNames(),
+        motions: (state.motions || []).map(function (motion) { return [motion.id, motion.url || ""]; }),
+        playing: slots.map(function (slot) { return slot.motionId || ""; }),
       });
       if (signature === wardrobeKey) return;
       wardrobeKey = signature;
@@ -1679,7 +1955,8 @@
       propNames().forEach(function (prop) {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = PROP_LABELS[prop] || prop;
+        const spec = (state.custom_props || {})[prop];
+        button.textContent = PROP_LABELS[prop] || (spec && spec.label) || prop;
         button.setAttribute("aria-pressed", targetWears(prop) ? "true" : "false");
         button.addEventListener("click", function () { postProp(selectedTarget, prop, "toggle"); });
         wardrobeEl.appendChild(button);
@@ -1689,6 +1966,37 @@
       clearButton.textContent = "Clear";
       clearButton.addEventListener("click", function () { postProp(selectedTarget, null, "clear"); });
       wardrobeEl.appendChild(clearButton);
+      const singerSelected = selectedTarget !== "You";
+      (state.motions || []).forEach(function (motion) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = motion.label || motion.id;
+        button.setAttribute("aria-pressed", targetPlays(motion.id) ? "true" : "false");
+        if (!singerSelected || !motion.url) button.disabled = true;
+        if (!motion.url) button.title = "Put " + motion.file + " in voice_llm/motions/";
+        else if (!singerSelected) button.title = "Select a singer";
+        button.addEventListener("click", function () {
+          motionTargets().forEach(function (slot) { playMotion(slot, motion); });
+          wardrobeKey = "";
+          layout(Math.max(1, (state.heads || []).length));
+          renderWardrobe();
+        });
+        wardrobeEl.appendChild(button);
+      });
+      const restButton = document.createElement("button");
+      restButton.type = "button";
+      restButton.textContent = "Rest";
+      if (!singerSelected) {
+        restButton.disabled = true;
+        restButton.title = "Select a singer";
+      }
+      restButton.addEventListener("click", function () {
+        motionTargets().forEach(stopMotion);
+        wardrobeKey = "";
+        layout(Math.max(1, (state.heads || []).length));
+        renderWardrobe();
+      });
+      wardrobeEl.appendChild(restButton);
     }
 
     pipEl.addEventListener("click", function () { selectTarget("You"); });
@@ -1704,6 +2012,8 @@
         if (index < heads.length) animateSlot(slot, heads[index], dt, now);
       });
       trackVision(dt);
+      tickPops(scene, dt);
+      tickPops(userRig, dt);
       controls.update();
       renderer.render(scene, camera);
       if (cameraRunning && !pipEl.hidden) arRenderer.render(arScene, arCamera);
@@ -1736,6 +2046,7 @@
           state = await response.json();
           stateAt = performance.now();
           syncModels(state.heads || []);
+          syncOrderedMotions(state.heads || []);
         }
       } catch (err) {
         // Keep the last snapshot if the poll misses a beat.

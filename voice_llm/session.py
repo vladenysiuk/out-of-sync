@@ -13,6 +13,8 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 
 from voice_llm.chunker import Chunker, Segment, SingFlush
 from voice_llm.metrics import TurnStats, log_turn
+from voice_llm.motions import motion_tags_from_tool_calls
+from voice_llm.props import tags_from_tool_calls
 from voice_llm.provider import Provider, build_client
 
 log = logging.getLogger("voice_llm")
@@ -51,6 +53,7 @@ class Turn:
     sentinel_sent: bool = False
     extends: bool = False
     record: bool = True
+    tools: list | None = None
 
 
 class ThinkFilter:
@@ -165,6 +168,27 @@ async def close_stream(stream: object | None) -> None:
         log.debug("failed to close stream", exc_info=True)
 
 
+def _absorb_tool_calls(found: dict[int, dict[str, str]], delta: object) -> None:
+    calls = getattr(delta, "tool_calls", None)
+    if not calls:
+        return
+    for item in calls:
+        index = int(getattr(item, "index", 0) or 0)
+        slot = found.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        call_id = getattr(item, "id", None)
+        if call_id:
+            slot["id"] = str(call_id)
+        function = getattr(item, "function", None)
+        if function is None:
+            continue
+        name = getattr(function, "name", None)
+        if name:
+            slot["name"] += str(name)
+        arguments = getattr(function, "arguments", None)
+        if arguments:
+            slot["arguments"] += str(arguments)
+
+
 def _delta_reasoning(delta: object) -> str | None:
     for name in ("reasoning_content", "reasoning"):
         value = getattr(delta, name, None)
@@ -251,9 +275,9 @@ class Session:
             record=True,
         )
 
-    def start_messages(self, messages: list[dict]) -> Turn:
+    def start_messages(self, messages: list[dict], *, tools: list | None = None) -> Turn:
         """Stream ``messages`` without writing them into history."""
-        return self._begin(messages, user_text="", extend=False, record=False)
+        return self._begin(messages, user_text="", extend=False, record=False, tools=tools)
 
     async def complete_text(self, messages: list[dict]) -> str:
         """Collect raw text from ``messages`` without ``Chunker`` splitting or tag stripping."""
@@ -297,8 +321,9 @@ class Session:
         user_text: str,
         extend: bool,
         record: bool,
+        tools: list | None = None,
     ) -> Turn:
-        turn = Turn(user_text=user_text, extends=extend, record=record)
+        turn = Turn(user_text=user_text, extends=extend, record=record, tools=tools)
         self._turn = turn
         self._spoken = []
 
@@ -456,16 +481,10 @@ class Session:
         think = ThinkFilter()
         stream = None
         content_seen = False
+        tool_calls: dict[int, dict[str, str]] = {}
         try:
-            kwargs = provider.request_kwargs()
-            if self.max_tokens is not None:
-                kwargs["max_tokens"] = self.max_tokens
-            stream = await self._client_for(provider).chat.completions.create(
-                model=provider.model,
-                messages=messages,
-                stream=True,
-                **kwargs,
-            )
+            tools = turn.tools if turn is not None else None
+            stream = await self._open_stream(provider, messages, tools)
             if turn is not None:
                 turn.stream = stream
             async for chunk in stream:
@@ -476,6 +495,7 @@ class Session:
                 if not choices:
                     continue
                 delta = choices[0].delta
+                _absorb_tool_calls(tool_calls, delta)
                 reasoning = _delta_reasoning(delta)
                 if reasoning and reasoning.strip() and not content_seen:
                     stats.reasoning_before_content = True
@@ -490,6 +510,19 @@ class Session:
             if tail:
                 content_seen = True
                 yield tail
+            if tool_calls:
+                calls = [tool_calls[index] for index in sorted(tool_calls)]
+                tag_text = " ".join(
+                    part
+                    for part in (
+                        tags_from_tool_calls(calls),
+                        motion_tags_from_tool_calls(calls),
+                    )
+                    if part
+                )
+                if tag_text:
+                    content_seen = True
+                    yield tag_text
         except APIStatusError as exc:
             if exc.status_code == 429 or 500 <= exc.status_code <= 599:
                 raise RetryableStatus(exc.status_code, _retry_after(exc)) from exc
@@ -501,6 +534,33 @@ class Session:
             if turn is not None and turn.stream is stream:
                 turn.stream = None
             await close_stream(stream)
+
+    async def _open_stream(self, provider: Provider, messages: list[dict], tools: list | None) -> object:
+        kwargs = provider.request_kwargs()
+        if self.max_tokens is not None:
+            kwargs["max_tokens"] = self.max_tokens
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+        client = self._client_for(provider)
+        try:
+            return await client.chat.completions.create(
+                model=provider.model,
+                messages=messages,
+                stream=True,
+                **kwargs,
+            )
+        except APIStatusError as exc:
+            if not tools or exc.status_code != 400:
+                raise
+            kwargs.pop("tools", None)
+            kwargs.pop("tool_choice", None)
+            return await client.chat.completions.create(
+                model=provider.model,
+                messages=messages,
+                stream=True,
+                **kwargs,
+            )
 
     def _finish_stats(self, stats: TurnStats) -> None:
         if stats.total_ms is None and stats.sent_perf is not None:

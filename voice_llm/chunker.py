@@ -23,9 +23,11 @@ from voice_llm.markup import (
     parse_note_open,
     parse_sing_open,
 )
+from voice_llm.motions import MotionCue, motion_tag_at
+from voice_llm.props import PropMove, prop_tag_at
 
 SingFlush = Literal["block", "note"]
-SegmentKind = Literal["speech", "sing", "rap", "note", "control"]
+SegmentKind = Literal["speech", "sing", "rap", "note", "control", "prop", "motion"]
 
 ABBREVIATIONS = {
     "mr",
@@ -51,7 +53,7 @@ HARD_FLUSH = 120
 _TAG_COMPLETE = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)=([^\]]*)\]")
 _TAG_OPEN = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*=[^\]]*$")
 _TAG_NAME = re.compile(r"\[[A-Za-z_]*$")
-_TAG_ATTR_OPEN = re.compile(r"\[(?:sing|rap|note)\s+[^\]]*$", re.IGNORECASE)
+_TAG_ATTR_OPEN = re.compile(r"\[(?:sing|rap|note|move|craft|motion)\s+[^\]]*$", re.IGNORECASE)
 _STRIP_TAGS = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*=[^\]]*\]")
 _RAP_BAR_SEP = re.compile(r"[/\n]+")
 
@@ -64,6 +66,8 @@ class Segment:
     index: int
     target: tuple[str, ...] | None = None
     bar: int | None = None
+    prop: PropMove | None = None
+    motion: MotionCue | None = None
 
 
 def _classify_period(text: str, index: int) -> str:
@@ -199,6 +203,8 @@ class Chunker:
         *,
         target: tuple[str, ...] | None = None,
         bar: int | None = None,
+        prop: PropMove | None = None,
+        motion: MotionCue | None = None,
     ) -> Segment | None:
         cleaned = text.strip()
         if kind in ("speech", "rap"):
@@ -212,7 +218,9 @@ class Chunker:
             cleaned = cleaned.strip()
         if not cleaned:
             return None
-        segment = Segment(kind, cleaned, self.emotion, self._count, target=target, bar=bar)
+        segment = Segment(
+            kind, cleaned, self.emotion, self._count, target=target, bar=bar, prop=prop, motion=motion
+        )
         self._count += 1
         if kind in ("speech", "sing", "rap"):
             self._spoken_count += 1
@@ -236,6 +244,12 @@ class Chunker:
             return "close_note"
         if parse_control_tag(buf) is not None:
             return "control"
+        prop_tag = prop_tag_at(buf)
+        if prop_tag is not None:
+            return "wait" if prop_tag[0] == "wait" else "prop"
+        motion_tag = motion_tag_at(buf)
+        if motion_tag is not None:
+            return "wait" if motion_tag[0] == "wait" else "motion"
         if (
             SING_OPEN.startswith(low)
             or SING_CLOSE.startswith(low)
@@ -372,6 +386,26 @@ class Chunker:
                     segment = self._emit("control", action)
                     if segment:
                         out.append(segment)
+                    continue
+                if status == "prop":
+                    prop_tag = prop_tag_at(self.buf)
+                    assert prop_tag is not None and prop_tag[0] == "ready"
+                    _state, end_idx, move = prop_tag
+                    self.buf = self.buf[end_idx:]
+                    if move is not None:
+                        segment = self._emit("prop", move.summary, prop=move)
+                        if segment:
+                            out.append(segment)
+                    continue
+                if status == "motion":
+                    motion_tag = motion_tag_at(self.buf)
+                    assert motion_tag is not None and motion_tag[0] == "ready"
+                    _state, end_idx, cue = motion_tag
+                    self.buf = self.buf[end_idx:]
+                    if cue is not None:
+                        segment = self._emit("motion", cue.summary, motion=cue)
+                        if segment:
+                            out.append(segment)
                     continue
                 if status == "tag":
                     self._consume_tag()

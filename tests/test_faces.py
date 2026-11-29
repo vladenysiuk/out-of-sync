@@ -239,6 +239,64 @@ def test_stage_serves_prop_models_from_cache_or_bundle(tmp_path, monkeypatch) ->
     assert "crown" not in models
 
 
+def test_stage_serves_motion_clips() -> None:
+    stage = FaceStage(["Ada", "Bea", "Cal"])
+    status, content_type, body = stage.handle("/motions/dance.vrma")
+    assert status == 200
+    assert content_type == "model/gltf-binary"
+    assert body[:4] == b"glTF"
+    assert stage.handle("/motions/idle.vrma")[0] == 200
+    assert stage.handle("/motions/walk.vrma")[0] == 200
+    missing = stage.handle("/motions/VRMA_01.vrma")
+    assert missing[0] == 404
+    assert missing[2] == b"motion not found"
+    assert stage.handle("/motions/not_a_motion.vrma")[0] == 404
+    motions = {item["id"]: item for item in stage.snapshot()["motions"]}
+    assert list(motions) == [
+        "idle", "walk", "dance", "show", "wave", "peace", "shoot", "spin", "pose", "squat",
+    ]
+    assert motions["dance"]["url"] == "/motions/dance.vrma"
+    assert motions["wave"]["url"] is None
+    assert motions["wave"]["file"] == "VRMA_02.vrma"
+
+
+def test_prepare_motion_clip_keeps_rotations_and_unwraps_vrm0() -> None:
+    import re
+    import subprocess
+    from pathlib import Path
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if not jsc.is_file():
+        pytest.skip("macOS JavaScriptCore CLI not available")
+    html = (Path(__file__).resolve().parents[1] / "voice_llm" / "stage.html").read_text()
+    module_match = re.search(r'<script type="module">(.*)</script>', html, re.S)
+    assert module_match is not None
+    module_body = re.sub(r"^\s*import\s+.*?;\s*$", "", module_match.group(1), flags=re.M)
+    fn_match = re.search(
+        r"(function\s+prepareMotionClip\s*\([^)]*\)\s*\{.*?\n    \})",
+        module_body,
+        re.S,
+    )
+    assert fn_match is not None
+    script = fn_match.group(1) + """
+    const clip = { tracks: [
+      { name: "hips.quaternion", values: [1, 2, 3, 4] },
+      { name: "happy.weight", values: [1] },
+      { name: "VRMLookAtQuaternionProxy.quaternion", values: [0, 0, 0, 1] },
+      { name: "hips.position", values: [1, 2, 3, 4, 5, 6] },
+    ]};
+    prepareMotionClip(clip);
+    const names = clip.tracks.map(function (track) { return track.name; });
+    if (names.join(",") !== "hips.quaternion") throw new Error(names.join(","));
+    if (clip.tracks[0].values.join(",") !== "1,2,3,4") throw new Error(clip.tracks[0].values.join(","));
+    const vrm0 = { tracks: [{ name: "hips.quaternion", values: [1, 2, 3, 4] }] };
+    prepareMotionClip(vrm0, "0");
+    if (vrm0.tracks[0].values.join(",") !== "-1,2,-3,4") throw new Error(vrm0.tracks[0].values.join(","));
+    """
+    completed = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_stage_settings_round_trip(tmp_path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(

@@ -29,6 +29,8 @@ from voice_llm.sing import (
     target_seconds,
     wav_seconds,
 )
+from voice_llm.motions import MotionCue, schedule_stage_motion
+from voice_llm.props import PropMove, format_wardrobe, schedule_stage_prop
 from voice_llm.stage_log import (
     ChannelStateKind,
     ChannelView,
@@ -81,6 +83,15 @@ def segments_to_markup(segments: list[Segment]) -> str:
 
     for seg in segments:
         if seg.kind in ("note", "control"):
+            continue
+        if seg.kind in ("prop", "motion"):
+            close_active()
+            label = seg.text.strip()
+            if not label:
+                continue
+            if parts and not parts[-1].endswith(" "):
+                parts.append(" ")
+            parts.append(f"({label})")
             continue
         body = seg.text.strip()
         if not body:
@@ -223,21 +234,25 @@ def _stage_reset_head(stage: FaceStage | None, name: str) -> None:
 
 @dataclass
 class _QueuedWorkItem:
-    take: Take
-    emotion: str | None
+    take: Take | None = None
+    emotion: str | None = None
     note_token: str | None = None
     bar: int | None = None
     start_sample: int | None = None
     gain: float = 1.0
+    prop: PropMove | None = None
+    motion: MotionCue | None = None
 
 
 @dataclass
 class _RenderedClipItem:
     wav: bytes
-    cue: MouthPlan
-    meta: ClipMeta
+    cue: MouthPlan | None
+    meta: ClipMeta | None
     start_sample: int | None = None
     gain: float = 1.0
+    prop: PropMove | None = None
+    motion: MotionCue | None = None
 
 
 @dataclass
@@ -464,6 +479,19 @@ class _ChannelCoordinator:
         while self.unmuted is not None and not self.unmuted.is_set():
             await self.unmuted.wait()
 
+    def _wardrobe_text(self) -> str:
+        export = getattr(self.stage, "export_wardrobe", None)
+        if not callable(export):
+            return ""
+        return format_wardrobe(export(), self.canonical_order)
+
+    def _prop_tools(self) -> list[dict] | None:
+        definitions = getattr(self.stage, "prop_tool_definitions", None)
+        if not callable(definitions):
+            return None
+        tools = definitions()
+        return list(tools) if tools else None
+
     def _channel_views(self) -> list[ChannelView]:
         return [self.slots[name].view() for name in self.canonical_order]
 
@@ -645,6 +673,18 @@ class _ChannelCoordinator:
                         return
                     if slot.dropped:
                         continue
+                    if item.prop is not None:
+                        await clip_q.put(
+                            _RenderedClipItem(wav=b"", cue=None, meta=None, prop=item.prop)
+                        )
+                        continue
+                    if item.motion is not None:
+                        await clip_q.put(
+                            _RenderedClipItem(wav=b"", cue=None, meta=None, motion=item.motion)
+                        )
+                        continue
+                    if item.take is None:
+                        continue
                     wav, spans = await asyncio.to_thread(
                         _render_take_aligned, self.synthesize, item.take, agent.voice
                     )
@@ -676,6 +716,14 @@ class _ChannelCoordinator:
                 if rendered is None:
                     break
                 if slot.dropped:
+                    continue
+                if rendered.prop is not None:
+                    await self._wait_unmuted()
+                    schedule_stage_prop(self.stage, self.mixer, agent.name, rendered.prop)
+                    continue
+                if rendered.motion is not None:
+                    await self._wait_unmuted()
+                    schedule_stage_motion(self.stage, self.mixer, agent.name, rendered.motion)
                     continue
                 await self._wait_unmuted()
                 if slot.dropped:
@@ -739,8 +787,9 @@ class _ChannelCoordinator:
                     allow_idle=allow_idle,
                     addressed=addressed,
                     active_song_bar=self._active_song_bar(),
+                    wardrobe=self._wardrobe_text(),
                 )
-                turn = agent.session.start_messages(messages)
+                turn = agent.session.start_messages(messages, tools=self._prop_tools())
                 peers_vocal_at_start = any(
                     s.agent.name != agent.name and s.state in ("speaking", "rapping")
                     for s in self.slots.values()
@@ -761,6 +810,24 @@ class _ChannelCoordinator:
                         if segment.text == "idle" and allow_idle and not slot.vocal_segments:
                             agent.session.cancel()
                             break
+                        continue
+
+                    if segment.kind == "prop":
+                        slot.vocal_segments.append(segment)
+                        self._print_vocal(agent.name, f"({segment.text})")
+                        if segment.prop is not None:
+                            work_q.put_nowait(_QueuedWorkItem(prop=segment.prop))
+                        if header_ready is not None:
+                            header_ready.set()
+                        continue
+
+                    if segment.kind == "motion":
+                        slot.vocal_segments.append(segment)
+                        self._print_vocal(agent.name, f"({segment.text})")
+                        if segment.motion is not None:
+                            work_q.put_nowait(_QueuedWorkItem(motion=segment.motion))
+                        if header_ready is not None:
+                            header_ready.set()
                         continue
 
                     # Vocal segment ("speech", "rap", "sing")

@@ -45,6 +45,14 @@ from voice_llm.sing import (
     synthesize_take,
     wav_seconds,
 )
+from voice_llm.motions import MotionCue, schedule_stage_motion
+from voice_llm.props import (
+    PropMove,
+    apply_prop,
+    empty_wardrobe,
+    format_wardrobe,
+    schedule_stage_prop,
+)
 from voice_llm.stage_log import PublicEntry, StageLog
 from voice_llm.transport import (
     DEFAULT_BEATS_PER_BAR,
@@ -423,6 +431,7 @@ def director_messages(
     last_speaker: str | None = None,
     beats_since_user: int = 0,
     can_yield: bool = False,
+    wardrobe: str = "",
 ) -> list[dict[str, str]]:
     """Build compact messages for the fast backstage Director model."""
     roster = ", ".join(names)
@@ -465,8 +474,13 @@ def director_messages(
         hints.append(f"Last speaker: {last_speaker}")
     if addressed_speaker and beats_since_user == 0:
         hints.append(f"User directly addressed: {addressed_speaker} (prefer waking {addressed_speaker})")
+    if wardrobe:
+        hints.append("Singers can [move] or [craft] props")
 
-    user = f"[Conversation]\n{conv}\n\n" + " | ".join(hints) + "\nNext beat JSON:"
+    user = f"[Conversation]\n{conv}\n\n"
+    if wardrobe:
+        user += f"[Wardrobe]\n{wardrobe}\n\n"
+    user += " | ".join(hints) + "\nNext beat JSON:"
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
@@ -479,10 +493,13 @@ def performer_speak_messages(
     recent_public: Sequence[PublicEntry],
     *,
     cue: str = "",
+    wardrobe: str = "",
 ) -> list[dict[str, str]]:
     sections: list[str] = []
     if recent_public:
         sections.append("[Conversation]\n" + "\n".join(f"{e.speaker}: {e.text}" for e in recent_public))
+    if wardrobe:
+        sections.append("[Wardrobe]\n" + wardrobe)
     direction = f" ({cue})" if cue else ""
     sections.append(f"Your turn on mic, {name}{direction}. Reply naturally in 1–2 short sentences.")
     return [
@@ -499,10 +516,13 @@ def performer_interject_messages(
     victim: str,
     victim_opening: str,
     cue: str = "",
+    wardrobe: str = "",
 ) -> list[dict[str, str]]:
     sections: list[str] = []
     if recent_public:
         sections.append("[Conversation]\n" + "\n".join(f"{e.speaker}: {e.text}" for e in recent_public))
+    if wardrobe:
+        sections.append("[Wardrobe]\n" + wardrobe)
     reason = f" Direction: {cue}." if cue else ""
     sections.append(
         f'{victim} is mid-sentence saying: "{victim_opening}"\n'
@@ -567,22 +587,26 @@ def format_director_summary(plan: DirectorPlan) -> tuple[str, str]:
 
 @dataclass
 class _SynthItem:
-    take: Take
-    emotion: str | None
+    take: Take | None = None
+    emotion: str | None = None
     display_text: str = ""
     segment: Segment | None = None
     note_token: str | None = None
     bar: int | None = None
+    prop: PropMove | None = None
+    motion: MotionCue | None = None
 
 
 @dataclass
 class _ReadyClip:
-    wav: bytes
-    cue: MouthPlan
-    meta: ClipMeta
+    wav: bytes = b""
+    cue: MouthPlan | None = None
+    meta: ClipMeta | None = None
     display_text: str = ""
     segment: Segment | None = None
     bar: int | None = None
+    prop: PropMove | None = None
+    motion: MotionCue | None = None
 
 
 @dataclass
@@ -693,6 +717,8 @@ class _DirectedCoordinator:
         # Speculative state (updated by Producer up to 5 beats ahead of playback)
         self.log.sync_from_chunks()
         self.spec_entries: list[PublicEntry] = list(self.log.public_entries)
+        export = getattr(stage, "export_wardrobe", None)
+        self.spec_wardrobe = export() if callable(export) else empty_wardrobe(self.names)
         self.spec_last_speaker: str | None = self._initial_last_speaker()
         self.spec_beats_since_user = 0
         self.planned_utterances = 0
@@ -732,6 +758,24 @@ class _DirectedCoordinator:
         )
         if len(self.spec_entries) > max(40, self.max_turns * 3):
             self.spec_entries = self.spec_entries[-max(40, self.max_turns * 3) :]
+
+    def _wardrobe_text(self) -> str:
+        return format_wardrobe(self.spec_wardrobe, self.names)
+
+    def _prop_tools(self) -> list[dict] | None:
+        definitions = getattr(self.stage, "prop_tool_definitions", None)
+        if not callable(definitions):
+            return None
+        tools = definitions()
+        return list(tools) if tools else None
+
+    def _apply_spec_prop(self, move: PropMove | None) -> None:
+        if move is None:
+            return
+        try:
+            self.spec_wardrobe = apply_prop(self.spec_wardrobe, move, self.names)
+        except ValueError:
+            return
 
     def _recent_speculative(self) -> list[PublicEntry]:
         non_empty = [e for e in self.spec_entries if e.text]
@@ -777,6 +821,7 @@ class _DirectedCoordinator:
             last_speaker=self.spec_last_speaker,
             beats_since_user=self.spec_beats_since_user,
             can_yield=self.can_yield,
+            wardrobe=self._wardrobe_text(),
         )
         try:
             async with self._director_lock:
@@ -864,6 +909,18 @@ class _DirectedCoordinator:
                     item = await work_q.get()
                     if item is None:
                         return
+                    if item.prop is not None:
+                        await beat.clip_q.put(
+                            _ReadyClip(prop=item.prop, display_text=item.display_text, segment=item.segment)
+                        )
+                        continue
+                    if item.motion is not None:
+                        await beat.clip_q.put(
+                            _ReadyClip(motion=item.motion, display_text=item.display_text, segment=item.segment)
+                        )
+                        continue
+                    if item.take is None:
+                        continue
                     wav, spans = await asyncio.to_thread(
                         _render_take_aligned, self.synthesize, item.take, agent.voice
                     )
@@ -890,10 +947,26 @@ class _DirectedCoordinator:
                     agent.name,
                     self._recent_speculative(),
                     cue=beat.plan.cue,
+                    wardrobe=self._wardrobe_text(),
                 )
-                turn = agent.session.start_messages(msgs)
+                turn = agent.session.start_messages(msgs, tools=self._prop_tools())
                 async for seg in agent.session.iter_segments(turn):
                     if seg.kind in ("note", "control"):
+                        continue
+                    if seg.kind == "prop":
+                        segments.append(seg)
+                        self._apply_spec_prop(seg.prop)
+                        if seg.prop is not None:
+                            work_q.put_nowait(
+                                _SynthItem(prop=seg.prop, display_text=seg.text, segment=seg)
+                            )
+                        continue
+                    if seg.kind == "motion":
+                        segments.append(seg)
+                        if seg.motion is not None:
+                            work_q.put_nowait(
+                                _SynthItem(motion=seg.motion, display_text=seg.text, segment=seg)
+                            )
                         continue
                     segments.append(seg)
                     for item in self._speech_or_rap_items(seg):
@@ -933,6 +1006,18 @@ class _DirectedCoordinator:
                         return
                     if beat.victim_dropped:
                         continue
+                    if item.prop is not None:
+                        await beat.victim_q.put(
+                            _ReadyClip(prop=item.prop, display_text=item.display_text, segment=item.segment)
+                        )
+                        continue
+                    if item.motion is not None:
+                        await beat.victim_q.put(
+                            _ReadyClip(motion=item.motion, display_text=item.display_text, segment=item.segment)
+                        )
+                        continue
+                    if item.take is None:
+                        continue
                     wav, spans = await asyncio.to_thread(
                         _render_take_aligned, self.synthesize, item.take, victim.voice
                     )
@@ -960,13 +1045,31 @@ class _DirectedCoordinator:
                         victim.system_prompt,
                         victim.name,
                         snapshot,
+                        wardrobe=self._wardrobe_text(),
                     )
-                    turn = victim.session.start_messages(msgs)
+                    turn = victim.session.start_messages(msgs, tools=self._prop_tools())
                     async for seg in victim.session.iter_segments(turn):
                         if beat.victim_dropped:
                             victim.session.cancel()
                             break
                         if seg.kind in ("note", "control"):
+                            continue
+                        if seg.kind == "prop":
+                            victim_segments.append(seg)
+                            self._apply_spec_prop(seg.prop)
+                            if seg.prop is not None:
+                                v_work_q.put_nowait(
+                                    _SynthItem(prop=seg.prop, display_text=seg.text, segment=seg)
+                                )
+                            first_clause_ev.set()
+                            continue
+                        if seg.kind == "motion":
+                            victim_segments.append(seg)
+                            if seg.motion is not None:
+                                v_work_q.put_nowait(
+                                    _SynthItem(motion=seg.motion, display_text=seg.text, segment=seg)
+                                )
+                            first_clause_ev.set()
                             continue
                         victim_segments.append(seg)
                         for item in self._speech_or_rap_items(seg):
@@ -988,13 +1091,31 @@ class _DirectedCoordinator:
                         victim=victim.name,
                         victim_opening=opening,
                         cue=beat.plan.cue,
+                        wardrobe=self._wardrobe_text(),
                     )
-                    turn = jumper.session.start_messages(msgs)
+                    turn = jumper.session.start_messages(msgs, tools=self._prop_tools())
                     async for seg in jumper.session.iter_segments(turn):
                         if seg.kind in ("note", "control"):
                             continue
+                        if seg.kind == "prop":
+                            jumper_segments.append(seg)
+                            self._apply_spec_prop(seg.prop)
+                            if seg.prop is not None:
+                                await beat.jumper_q.put(
+                                    _ReadyClip(prop=seg.prop, display_text=seg.text, segment=seg)
+                                )
+                            continue
+                        if seg.kind == "motion":
+                            jumper_segments.append(seg)
+                            if seg.motion is not None:
+                                await beat.jumper_q.put(
+                                    _ReadyClip(motion=seg.motion, display_text=seg.text, segment=seg)
+                                )
+                            continue
                         jumper_segments.append(seg)
                         for item in self._speech_or_rap_items(seg):
+                            if item.take is None:
+                                continue
                             wav, spans = await asyncio.to_thread(
                                 _render_take_aligned, self.synthesize, item.take, jumper.voice
                             )
@@ -1261,6 +1382,20 @@ class _DirectedCoordinator:
                 if clip is None:
                     break
                 await self._wait_unmuted()
+                if clip.prop is not None:
+                    schedule_stage_prop(self.stage, self.mixer, speaker, clip.prop)
+                    if clip.segment is not None:
+                        played_segments.append(clip.segment)
+                    self._print_vocal(speaker, f"({clip.display_text})")
+                    continue
+                if clip.motion is not None:
+                    schedule_stage_motion(self.stage, self.mixer, speaker, clip.motion)
+                    if clip.segment is not None:
+                        played_segments.append(clip.segment)
+                    self._print_vocal(speaker, f"({clip.display_text})")
+                    continue
+                if clip.meta is None or clip.cue is None:
+                    continue
                 if clip.segment is not None:
                     played_segments.append(clip.segment)
                 self._print_vocal(speaker, clip.display_text)
@@ -1323,6 +1458,20 @@ class _DirectedCoordinator:
                 await self._wait_unmuted()
                 if beat.victim_dropped:
                     continue
+                if clip.prop is not None:
+                    schedule_stage_prop(self.stage, self.mixer, victim_name, clip.prop)
+                    if clip.segment is not None:
+                        victim_segments.append(clip.segment)
+                    self._print_vocal(victim_name, f"({clip.display_text})")
+                    continue
+                if clip.motion is not None:
+                    schedule_stage_motion(self.stage, self.mixer, victim_name, clip.motion)
+                    if clip.segment is not None:
+                        victim_segments.append(clip.segment)
+                    self._print_vocal(victim_name, f"({clip.display_text})")
+                    continue
+                if clip.meta is None or clip.cue is None:
+                    continue
                 if clip.segment is not None:
                     victim_segments.append(clip.segment)
                 self._print_vocal(victim_name, clip.display_text)
@@ -1383,6 +1532,20 @@ class _DirectedCoordinator:
                         self.last_printed_speaker = None
                         self.write(f"\n  [{victim_name} yielded politely]\n")
                 await self._wait_unmuted()
+                if clip.prop is not None:
+                    schedule_stage_prop(self.stage, self.mixer, jumper_name, clip.prop)
+                    if clip.segment is not None:
+                        jumper_segments.append(clip.segment)
+                    self._print_vocal(jumper_name, f"({clip.display_text})")
+                    continue
+                if clip.motion is not None:
+                    schedule_stage_motion(self.stage, self.mixer, jumper_name, clip.motion)
+                    if clip.segment is not None:
+                        jumper_segments.append(clip.segment)
+                    self._print_vocal(jumper_name, f"({clip.display_text})")
+                    continue
+                if clip.meta is None or clip.cue is None:
+                    continue
                 if clip.segment is not None:
                     jumper_segments.append(clip.segment)
                 self._print_vocal(jumper_name, clip.display_text)

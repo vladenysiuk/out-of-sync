@@ -26,6 +26,8 @@ from voice_llm.listen import (
     warmup_listener,
 )
 from voice_llm.markup import parse_rap, parse_sing
+from voice_llm.motions import MotionCue, motion_prompt, schedule_stage_motion
+from voice_llm.props import PROP_PROMPT, PropMove, schedule_stage_prop
 from voice_llm.provider import cheaper_inference, load_api_key
 from voice_llm.session import Session
 from voice_llm.stage_log import channel_identity_prompt, performer_identity_prompt
@@ -107,7 +109,12 @@ def identity_prompt(base: str, name: str, names: list[str]) -> str:
     """Shared prompt plus this agent's name."""
     others = [item for item in names if item != name]
     who = f"The other speakers are {', '.join(others)}. " if others else ""
-    line = f"You are {name}. {who}Reply with only your own next line."
+    line = (
+        f"You are {name}. {who}Reply with only your own next line.\n"
+        + PROP_PROMPT
+        + "\n"
+        + motion_prompt()
+    )
     return base.rstrip() + "\n\n" + line
 
 
@@ -220,7 +227,7 @@ def present_cue(
 
 def takes_for(segment: Segment) -> list[Take]:
     """Takes to synthesize for one speech, rap, or sing segment."""
-    if segment.kind in ("note", "control"):
+    if segment.kind in ("note", "control", "prop", "motion"):
         return []
     if segment.kind == "sing":
         notes = parse_sing(segment.text)
@@ -333,6 +340,16 @@ def _last_agent_speaker(chunks: list[tuple[str, str]], agents: list[Agent]) -> s
         if speaker in known:
             return speaker
     return None
+
+
+def _stage_prop_tools(stage: FaceStage | None) -> list[dict] | None:
+    if stage is None:
+        return None
+    definitions = getattr(stage, "prop_tool_definitions", None)
+    if not callable(definitions):
+        return None
+    tools = definitions()
+    return list(tools) if tools else None
 
 
 def _stage_reset_heads(stage: FaceStage | None) -> None:
@@ -507,6 +524,7 @@ async def run_chorus(
                 max_utterances=remaining,
                 spoken_counter=spoken,
                 unmuted=unmuted,
+                stage=stage,
             )
             await play_queue.put(None)
             await asyncio.gather(player, *background)
@@ -623,6 +641,7 @@ async def _speak_rounds(
     max_utterances: int | None,
     spoken_counter: list[int] | None = None,
     unmuted: asyncio.Event | None = None,
+    stage: FaceStage | None = None,
 ) -> None:
     inflight: list[Utterance] = []
     spoken = 0
@@ -638,7 +657,7 @@ async def _speak_rounds(
             inflight.append(utterance)
             background.append(asyncio.create_task(_synthesize(agent.voice, utterance, synthesize)))
             await play_queue.put(utterance)
-            await _generate_text(agent, chunks, utterance, write, max_turns)
+            await _generate_text(agent, chunks, utterance, write, max_turns, stage=stage)
             spoken += 1
             if spoken_counter is not None:
                 spoken_counter[0] += 1
@@ -650,17 +669,23 @@ async def _generate_text(
     utterance: Utterance,
     write: Writer,
     max_turns: int,
+    stage: FaceStage | None = None,
 ) -> None:
     segments: list[Segment] = []
     try:
         messages = turn_messages(agent.system_prompt, agent.name, chunks, max_turns)
-        turn = agent.session.start_messages(messages)
+        tools = _stage_prop_tools(stage)
+        turn = agent.session.start_messages(messages, tools=tools)
         write(f"\n{agent.name}> ")
         async for segment in agent.session.iter_segments(turn):
             segments.append(segment)
             write(segment.text + " ")
             for take in takes_for(segment):
                 queue_take(utterance, segment, take)
+            if segment.kind == "prop" and segment.prop is not None:
+                utterance.work.put_nowait(segment.prop)
+            if segment.kind == "motion" and segment.motion is not None:
+                utterance.work.put_nowait(segment.motion)
         write("\n")
         text = markup_from_segments(segments)
         if text:
@@ -691,6 +716,10 @@ async def _synthesize(voice: str, utterance: Utterance, synthesize: Synthesize) 
             item = await utterance.work.get()
             if item is None:
                 return
+            if isinstance(item, (PropMove, MotionCue)):
+                utterance.cues.put_nowait(item)
+                await utterance.clips.put(b"")
+                continue
             take, emotion = item
             wav, spans = await asyncio.to_thread(_render_cue, synthesize, take, voice)
             if not spans:
@@ -719,6 +748,12 @@ async def _play_utterance(
                     break
                 while unmuted is not None and not unmuted.is_set():
                     await unmuted.wait()
+                if isinstance(cue, PropMove):
+                    schedule_stage_prop(stage, mixer, utterance.speaker, cue)
+                    continue
+                if isinstance(cue, MotionCue):
+                    schedule_stage_motion(stage, mixer, utterance.speaker, cue)
+                    continue
                 present_cue(stage, mixer, utterance.speaker, cue, clip)
                 events.append(mixer.enqueue_wav(utterance.speaker, clip))
             if events:
@@ -737,6 +772,12 @@ async def _play_utterance(
                 break
             while unmuted is not None and not unmuted.is_set():
                 await unmuted.wait()
+            if isinstance(cue, PropMove):
+                schedule_stage_prop(stage, None, utterance.speaker, cue)
+                continue
+            if isinstance(cue, MotionCue):
+                schedule_stage_motion(stage, None, utterance.speaker, cue)
+                continue
             present_cue(stage, None, utterance.speaker, cue, clip)
             await asyncio.to_thread(play, clip)
         while unmuted is not None and not unmuted.is_set():
