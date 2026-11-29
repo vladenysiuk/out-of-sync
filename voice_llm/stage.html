@@ -144,6 +144,10 @@
       height: 100%;
       display: block;
     }
+    #cam {
+      opacity: 0;
+      pointer-events: none;
+    }
     #pip .pip-name {
       position: absolute;
       left: 0;
@@ -196,6 +200,7 @@
   <div id="pip" hidden>
     <div class="viewport">
       <video id="cam" playsinline autoplay muted></video>
+      <canvas id="cam-frame" aria-hidden="true"></canvas>
       <canvas id="ar" aria-hidden="true"></canvas>
     </div>
     <div id="gesture-badge" hidden></div>
@@ -1640,7 +1645,7 @@
       victory: "Peace",
       i_love_you: "I love you",
     };
-    const GESTURE_EMA_ALPHA = 0.35;
+    const GESTURE_EMA_ALPHA = 0.5;
     const GESTURE_CONFIRM = 0.5;
     const GESTURE_MARGIN = 0.08;
     const GESTURE_RELEASE = 0.35;
@@ -1648,6 +1653,8 @@
     const pipEl = document.getElementById("pip");
     const gestureBadge = document.getElementById("gesture-badge");
     const camVideo = document.getElementById("cam");
+    const camFrameCanvas = document.getElementById("cam-frame");
+    const camFrameCtx = camFrameCanvas.getContext("2d");
     const arCanvas = document.getElementById("ar");
     const wardrobeEl = document.getElementById("wardrobe");
     const arScene = new THREE.Scene();
@@ -1795,6 +1802,88 @@
     let lastVideoTime = -1;
     let detectStamp = 0;
     let visionTick = 0;
+
+    function oneEuroAlpha(cutoff, dt) {
+      const tau = 1 / (2 * Math.PI * Math.max(1e-4, cutoff));
+      return 1 / (1 + tau / Math.max(1e-4, dt));
+    }
+
+    function makeOneEuroScalar(minCutoff, beta, dCutoff) {
+      let initialized = false;
+      let x = 0;
+      let dx = 0;
+      return {
+        clear: function () { initialized = false; dx = 0; },
+        reset: function (value) {
+          x = value;
+          dx = 0;
+          initialized = true;
+          return x;
+        },
+        filter: function (value, dt) {
+          if (!initialized || !(dt > 0)) {
+            x = value;
+            dx = 0;
+            initialized = true;
+            return x;
+          }
+          const rawDx = (value - x) / dt;
+          dx += oneEuroAlpha(dCutoff, dt) * (rawDx - dx);
+          const cutoff = minCutoff + beta * Math.abs(dx);
+          x += oneEuroAlpha(cutoff, dt) * (value - x);
+          return x;
+        },
+      };
+    }
+
+    function makeOneEuroQuat(minCutoff, beta, dCutoff) {
+      let initialized = false;
+      const q = new THREE.Quaternion();
+      const target = new THREE.Quaternion();
+      let omega = 0;
+      return {
+        clear: function () { initialized = false; omega = 0; },
+        reset: function (value) {
+          q.copy(value).normalize();
+          omega = 0;
+          initialized = true;
+          return q;
+        },
+        filter: function (value, dt) {
+          target.copy(value).normalize();
+          if (!initialized || !(dt > 0)) {
+            q.copy(target);
+            omega = 0;
+            initialized = true;
+            return q;
+          }
+          if (q.dot(target) < 0) {
+            target.set(-target.x, -target.y, -target.z, -target.w);
+          }
+          const dot = Math.min(1, Math.max(-1, q.dot(target)));
+          const angle = 2 * Math.acos(Math.abs(dot));
+          const rawOmega = angle / dt;
+          omega += oneEuroAlpha(dCutoff, dt) * (rawOmega - omega);
+          const cutoff = minCutoff + beta * Math.abs(omega);
+          q.slerp(target, oneEuroAlpha(cutoff, dt)).normalize();
+          return q;
+        },
+      };
+    }
+
+    const poseFilterX = makeOneEuroScalar(1.8, 55.0, 4.0);
+    const poseFilterY = makeOneEuroScalar(1.8, 55.0, 4.0);
+    const poseFilterZ = makeOneEuroScalar(1.2, 30.0, 4.0);
+    const poseFilterScale = makeOneEuroScalar(1.2, 35.0, 4.0);
+    const poseFilterQuat = makeOneEuroQuat(1.6, 20.0, 4.0);
+
+    function clearPoseFilters() {
+      poseFilterX.clear();
+      poseFilterY.clear();
+      poseFilterZ.clear();
+      poseFilterScale.clear();
+      poseFilterQuat.clear();
+    }
     let gestureRecognizer = null;
     let gestureRecognizerPromise = null;
     let gestureError = "";
@@ -1814,11 +1903,29 @@
         : 4 / 3;
       const height = Math.max(1, Math.round(width / aspect));
       pipEl.style.height = height + "px";
-      arRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const frameW = camVideo.videoWidth > 0 ? camVideo.videoWidth : Math.max(1, Math.round(width * dpr));
+      const frameH = camVideo.videoHeight > 0 ? camVideo.videoHeight : Math.max(1, Math.round(height * dpr));
+      if (camFrameCanvas.width !== frameW || camFrameCanvas.height !== frameH) {
+        camFrameCanvas.width = frameW;
+        camFrameCanvas.height = frameH;
+        if (camFrameCtx && camVideo.readyState >= 2 && camVideo.videoWidth > 0) {
+          camFrameCtx.drawImage(camVideo, 0, 0, frameW, frameH);
+        }
+      }
+      arRenderer.setPixelRatio(dpr);
       arRenderer.setSize(width, height, false);
       arCamera.aspect = aspect;
       arCamera.fov = AR_FOV;
       arCamera.updateProjectionMatrix();
+    }
+
+    function drawCamFrame() {
+      if (!camFrameCtx || camVideo.readyState < 2 || !(camVideo.videoWidth > 0)) return;
+      if (camFrameCanvas.width !== camVideo.videoWidth || camFrameCanvas.height !== camVideo.videoHeight) {
+        resizePip();
+      }
+      camFrameCtx.drawImage(camVideo, 0, 0, camFrameCanvas.width, camFrameCanvas.height);
     }
 
     function round3(value) {
@@ -2107,15 +2214,16 @@
       considerGesture(categories || []);
     }
 
-    function trackVision(dt) {
+    function trackVision() {
       if (!cameraRunning || camVideo.readyState < 2) return;
       if (camVideo.currentTime === lastVideoTime) return;
       lastVideoTime = camVideo.currentTime;
       const now = Math.round(performance.now());
       detectStamp = now > detectStamp ? now : detectStamp + 1;
       visionTick += 1;
-      if (visionTick % 2 === 1 || !gestureRecognizer) trackFace(dt);
-      else trackGesture();
+      trackFace();
+      if (gestureRecognizer && visionTick % 4 === 0) trackGesture();
+      drawCamFrame();
     }
 
     function stopCamera() {
@@ -2125,6 +2233,10 @@
         camStream = null;
       }
       camVideo.srcObject = null;
+      lastVideoTime = -1;
+      lastFaceAt = 0;
+      clearPoseFilters();
+      if (camFrameCtx) camFrameCtx.clearRect(0, 0, camFrameCanvas.width, camFrameCanvas.height);
       liveSockets = null;
       userRig.visible = false;
       if (faceOccluder) faceOccluder.visible = false;
@@ -2155,9 +2267,13 @@
         camStream = stream;
         camVideo.srcObject = stream;
         await camVideo.play();
+        lastVideoTime = -1;
+        lastFaceAt = 0;
+        clearPoseFilters();
         cameraRunning = true;
         pipEl.hidden = false;
         resizePip();
+        drawCamFrame();
       } catch (err) {
         cameraError = err && err.message ? err.message : "Camera unavailable";
         if (camStream) {
@@ -2180,7 +2296,7 @@
       startCamera();
     }
 
-    function trackFace(dt) {
+    function trackFace() {
       if (!landmarker) return;
       let result;
       try {
@@ -2193,6 +2309,7 @@
         if (lastFaceAt && performance.now() - lastFaceAt > 400) {
           userRig.visible = false;
           if (faceOccluder) faceOccluder.visible = false;
+          clearPoseFilters();
         }
         return;
       }
@@ -2220,19 +2337,29 @@
         computeHeadBasis(result, _earSpan, _upSpan);
       }
       if (!(width > 1e-4)) return;
+      const nowMs = performance.now();
+      const faceDt = lastFaceAt > 0
+        ? Math.min(0.2, Math.max(1e-3, (nowMs - lastFaceAt) / 1000))
+        : (1 / 30);
       const wasHidden = !userRig.visible;
       userRig.visible = true;
-      lastFaceAt = performance.now();
+      lastFaceAt = nowMs;
       if (wasHidden) {
-        userRig.position.copy(_nose);
-        userRig.quaternion.copy(_targetQuat);
-        userRig.scale.setScalar(width);
+        userRig.position.set(
+          poseFilterX.reset(_nose.x),
+          poseFilterY.reset(_nose.y),
+          poseFilterZ.reset(_nose.z)
+        );
+        userRig.quaternion.copy(poseFilterQuat.reset(_targetQuat));
+        userRig.scale.setScalar(poseFilterScale.reset(width));
       } else {
-        const gain = 1 - Math.exp(-16 * dt);
-        userRig.position.lerp(_nose, gain);
-        userRig.quaternion.slerp(_targetQuat, gain);
-        const next = userRig.scale.x + (width - userRig.scale.x) * gain;
-        userRig.scale.setScalar(next);
+        userRig.position.set(
+          poseFilterX.filter(_nose.x, faceDt),
+          poseFilterY.filter(_nose.y, faceDt),
+          poseFilterZ.filter(_nose.z, faceDt)
+        );
+        userRig.quaternion.copy(poseFilterQuat.filter(_targetQuat, faceDt));
+        userRig.scale.setScalar(poseFilterScale.filter(width, faceDt));
       }
       if (posedWidth > 0) {
         liveSockets = LIVE_SOCKETS;
@@ -2246,7 +2373,7 @@
           right_ear: toLocalArray(_rightEar, _nose, _targetQuat, width),
         };
       }
-      updateFaceOccluder(landmarks, _nose.z, width);
+      updateFaceOccluder(landmarks, userRig.position.z, userRig.scale.x);
       syncUserProps();
     }
 
@@ -2444,7 +2571,7 @@
       slots.forEach(function (slot, index) {
         if (index < heads.length) animateSlot(slot, heads[index], dt, now);
       });
-      trackVision(dt);
+      trackVision();
       tickPops(scene, dt);
       tickPops(userRig, dt);
       tickNyan(now);
