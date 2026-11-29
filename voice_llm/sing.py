@@ -46,7 +46,7 @@ VOICE_MODELS: dict[str, str] = {
     "Moira": "en_GB-alba-medium",
 }
 
-BLOCK_RE = re.compile(r"\[(sing|rap)\](.*?)\[/\1\]", re.IGNORECASE | re.DOTALL)
+BLOCK_RE = re.compile(r"\[(sing|rap)(?:\s+[^\]]*)?\](.*?)\[/\1\]", re.IGNORECASE | re.DOTALL)
 NOTE_NAME = re.compile(r"([A-G])([#B]?)(\d+)$")
 STEPS = {
     "C": 0,
@@ -97,12 +97,13 @@ _RB_OPT_ENGINE_FINER = 0x20000000
 
 @dataclass(frozen=True)
 class Take:
-    """One spoken line, one rapped bar/token, or one sung syllable."""
+    """One spoken line, one rapped bar/token, one sung syllable, or one rest."""
 
     text: str
     pitch: float | None
     seconds: float | None
     style: str = "speech"
+    ensemble: bool = False
 
 
 @dataclass(frozen=True)
@@ -248,7 +249,7 @@ def spans(text: str) -> list[tuple[str, str]]:
 
 
 def takes(text: str) -> list[Take]:
-    """Plan each spoken line, rapped bar, and sung syllable."""
+    """Plan each spoken line, rapped bar, sung syllable, and rest."""
     planned: list[Take] = []
     for kind, body in spans(text):
         if kind == "speech":
@@ -260,9 +261,12 @@ def takes(text: str) -> list[Take]:
                 planned.append(Take(bar, None, dur, style="rap"))
             continue
         for syllable, note, beats in parse_sing(body):
-            planned.append(
-                Take(syllable, pitch_ratio(note_hz(note)), target_seconds(beats), style="sing")
-            )
+            if note == "R":
+                planned.append(Take("_", None, target_seconds(beats), style="rest"))
+            else:
+                planned.append(
+                    Take(syllable, pitch_ratio(note_hz(note)), target_seconds(beats), style="sing")
+                )
     return planned
 
 
@@ -481,12 +485,20 @@ def voice_base_hz(voice: str = VOICE) -> float:
     return _VOICE_BASE_HZ.get(model_spec, 175.0)
 
 
-def voice_folded_hz(hz: float, voice: str = VOICE) -> float:
-    """Fold ``hz`` by octaves into ``voice``'s natural singing register without detuning."""
+def voice_folded_hz(hz: float, voice: str = VOICE, *, ensemble: bool = False) -> float:
+    """Fold ``hz`` by octaves into ``voice``'s natural singing register without detuning.
+
+    When ``ensemble`` is True, treble voices keep notes across the shared harmony
+    span (``G3``..``C5``) at written octave so multi-part chords do not invert.
+    """
     base = voice_base_hz(voice)
     folded = float(np.clip(hz, 45.0, 1760.0))
-    low = max(60.0, base * 0.77)
-    high = min(880.0, base * 2.04)
+    if ensemble and base >= 150.0:
+        low = max(60.0, min(base * 0.77, 190.0))
+        high = min(880.0, max(base * 2.04, 530.0))
+    else:
+        low = max(60.0, base * 0.77)
+        high = min(880.0, base * 2.04)
     while folded > high and folded * 0.5 >= 55.0:
         folded *= 0.5
     while folded < low and folded * 2.0 <= 880.0:
@@ -674,7 +686,7 @@ def _rubberband_offline_stretch(
         return np.zeros(max(1, n_out), dtype=np.float32)
 
     time_ratio = float(np.clip(n_out / n_in, 0.15, 8.0))
-    clamped_pitch = float(np.clip(pitch_scale, 0.5, 2.0))
+    clamped_pitch = float(np.clip(pitch_scale, 0.4, 2.8))
     opts = (
         _RB_OPT_OFFLINE
         | _RB_OPT_THREADING_NEVER
@@ -1249,7 +1261,7 @@ def _sing_stretch_word(
             np.array([0.0, float(n_out)], dtype=np.float64),
         )
 
-    pitch_scale = float(np.clip(target_hz / max(ref_f0, 45.0), 0.5, 2.0))
+    pitch_scale = float(np.clip(target_hz / max(ref_f0, 45.0), 0.4, 2.8))
     min_span = int(0.020 * sample_rate)
     min_gap = int(0.018 * sample_rate)
 
@@ -1610,7 +1622,14 @@ def _synthesize_rap(text: str, voice: str, explicit_seconds: float | None) -> tu
     return out, spans
 
 
-def _synthesize_sing(text: str, voice: str, raw_hz: float, seconds: float) -> tuple[np.ndarray, list[VisemeSpan]]:
+def _synthesize_sing(
+    text: str,
+    voice: str,
+    raw_hz: float,
+    seconds: float,
+    *,
+    ensemble: bool = False,
+) -> tuple[np.ndarray, list[VisemeSpan]]:
     """Render a sung word with non-final prosody, F0 flattening, formant-preserved vowel sustain, and vibrato."""
     n_out_44k = max(256, int(round(seconds * SAMPLE_RATE)))
     raw, sr, pairs = _raw_sing_tts(text, voice)
@@ -1623,7 +1642,7 @@ def _synthesize_sing(text: str, voice: str, raw_hz: float, seconds: float) -> tu
     if source_44k.size == 0:
         return np.zeros(n_out_44k, dtype=np.float32), []
 
-    folded_hz = voice_folded_hz(raw_hz, voice)
+    folded_hz = voice_folded_hz(raw_hz, voice, ensemble=ensemble)
     base_f0 = voice_base_hz(voice)
     flattened, ref_f0 = _flatten_pitch_contour(source_44k, SAMPLE_RATE, base_f0)
 
@@ -1697,12 +1716,17 @@ def _apply_edges(samples: np.ndarray, *, attack_sec: float = 0.004, release_sec:
 
 
 def _render_take(take: Take, voice: str) -> tuple[np.ndarray, list[VisemeSpan]]:
+    if take.style == "rest":
+        dur = max(0.0, float(take.seconds or 0.0))
+        n_samples = max(1, int(round(dur * SAMPLE_RATE))) if dur > 0 else 0
+        spans = [VisemeSpan("rest", 0.0, dur, 0.0)] if dur > 0 else []
+        return np.zeros(n_samples, dtype=np.float32), spans
     if take.style == "rap" and take.pitch is None:
         return _synthesize_rap(take.text, voice, take.seconds)
     if take.pitch is None or take.seconds is None:
         return _synthesize_speech(take.text, voice)
     hz = float(np.clip(take.pitch * BASE_HZ, 55.0, 1760.0))
-    return _synthesize_sing(take.text, voice, hz, take.seconds)
+    return _synthesize_sing(take.text, voice, hz, take.seconds, ensemble=take.ensemble)
 
 
 def synthesize_samples(take: Take, voice: str = VOICE) -> np.ndarray:
@@ -1925,6 +1949,9 @@ class _QueuedClip:
     samples: np.ndarray
     offset: int
     done: Event
+    start_sample: int | None = None
+    meta: object | None = None
+    gain: float = 1.0
 
 
 class VoiceMixer:
@@ -1953,6 +1980,7 @@ class VoiceMixer:
         self._external_output = False
         self._external_latency: float | None = None
         self._last_audio_at = 0.0
+        self._frame_clock: int = 0
 
         names = list(dict.fromkeys(channels)) or [VOICE]
         count = len(names)
@@ -2047,12 +2075,16 @@ class VoiceMixer:
         if sample_rate <= 0 or sample_rate == self.sample_rate:
             return
         old_sr = self.sample_rate
+        ratio = sample_rate / float(old_sr)
         with self._lock:
+            self._frame_clock = int(round(self._frame_clock * ratio))
             for queue in self._queues.values():
                 for clip in queue:
                     remaining = clip.samples[clip.offset :]
                     clip.samples = _resample(remaining, old_sr, sample_rate) if remaining.size else remaining
                     clip.offset = 0
+                    if clip.start_sample is not None:
+                        clip.start_sample = int(round(clip.start_sample * ratio))
             self.sample_rate = sample_rate
 
     def sync_output_device(self) -> str | None:
@@ -2104,7 +2136,22 @@ class VoiceMixer:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def enqueue(self, channel: str, samples: np.ndarray, *, sample_rate: int | None = None) -> Event:
+    @property
+    def frame_clock(self) -> int:
+        """Monotonic mixer sample counter incremented on every ``mix_block``."""
+        with self._lock:
+            return self._frame_clock
+
+    def enqueue(
+        self,
+        channel: str,
+        samples: np.ndarray,
+        *,
+        sample_rate: int | None = None,
+        start_sample: int | None = None,
+        meta: object | None = None,
+        gain: float = 1.0,
+    ) -> Event:
         """Queue mono float32 ``samples`` on ``channel`` and return an Event set when played."""
         done = Event()
         mono = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -2117,27 +2164,112 @@ class VoiceMixer:
         with self._lock:
             if channel not in self._queues:
                 self._register(channel, 0.0)
-            self._queues[channel].append(_QueuedClip(mono, 0, done))
+            self._queues[channel].append(
+                _QueuedClip(
+                    mono,
+                    0,
+                    done,
+                    start_sample=start_sample,
+                    meta=meta,
+                    gain=float(gain),
+                )
+            )
         return done
 
-    def enqueue_wav(self, channel: str, wav: bytes) -> Event:
+    def enqueue_wav(
+        self,
+        channel: str,
+        wav: bytes,
+        *,
+        start_sample: int | None = None,
+        meta: object | None = None,
+        gain: float = 1.0,
+    ) -> Event:
         """Decode ``wav`` in memory and queue it onto ``channel``."""
         self.sync_output_device()
         samples, rate = wav_to_samples(wav)
         if rate != self.sample_rate:
             samples = _resample(samples, rate, self.sample_rate)
-        return self.enqueue(channel, samples)
+        return self.enqueue(
+            channel,
+            samples,
+            start_sample=start_sample,
+            meta=meta,
+            gain=gain,
+        )
+
+    def _channel_end_sample_locked(self, channel: str) -> int:
+        queue = self._queues.get(channel)
+        sim_cursor = self._frame_clock
+        if not queue:
+            return sim_cursor
+        for clip in queue:
+            if clip.offset == 0 and clip.start_sample is not None and clip.start_sample > sim_cursor:
+                sim_cursor = clip.start_sample
+            sim_cursor += max(0, clip.samples.size - clip.offset)
+        return sim_cursor
+
+    def enqueue_delay_seconds(self, channel: str, *, start_sample: int | None = None) -> float:
+        """Seconds until a clip enqueued right now on ``channel`` begins playing."""
+        with self._lock:
+            end_sample = self._channel_end_sample_locked(channel)
+            if start_sample is not None and start_sample > end_sample:
+                end_sample = start_sample
+            return max(0, end_sample - self._frame_clock) / self.sample_rate
 
     def queued_seconds(self, channel: str) -> float:
-        """Seconds of audio still waiting on ``channel``, not counting a clip not yet queued."""
+        """Seconds of audio (including scheduled start wait) still waiting on ``channel``."""
+        with self._lock:
+            end_sample = self._channel_end_sample_locked(channel)
+            return max(0, end_sample - self._frame_clock) / self.sample_rate
+
+    def channel_playing(self, channel: str) -> bool:
+        """Return True while ``channel`` still has unplayed audio queued."""
         with self._lock:
             queue = self._queues.get(channel)
             if not queue:
-                return 0.0
-            pending = 0
-            for clip in queue:
-                pending += clip.samples.size - clip.offset
-            return pending / self.sample_rate
+                return False
+            return any(clip.offset < clip.samples.size for clip in queue)
+
+    def drop_channel(
+        self,
+        channel: str,
+        *,
+        fade_ms: float = 30.0,
+    ) -> list[tuple[object | None, float]]:
+        """Fade out and flush ``channel`` alone, returning ``(meta, played_seconds)`` per clip."""
+        report: list[tuple[object | None, float]] = []
+        completed: list[Event] = []
+        fade_clip: _QueuedClip | None = None
+        with self._lock:
+            queue = self._queues.get(channel)
+            if not queue:
+                return []
+            first = True
+            while queue:
+                clip = queue.popleft()
+                played_sec = clip.offset / float(self.sample_rate)
+                report.append((clip.meta, played_sec))
+                if first and 0 < clip.offset < clip.samples.size and fade_ms > 0.0:
+                    first = False
+                    rem = clip.samples.size - clip.offset
+                    fade_len = min(rem, max(1, int(round((fade_ms / 1000.0) * self.sample_rate))))
+                    tail = clip.samples[clip.offset : clip.offset + fade_len].copy()
+                    if fade_len > 1:
+                        tail *= 0.5 * (
+                            1.0 + np.cos(np.pi * np.arange(fade_len, dtype=np.float32) / fade_len)
+                        )
+                    fade_clip = _QueuedClip(
+                        tail, 0, clip.done, start_sample=None, meta=None, gain=clip.gain
+                    )
+                    continue
+                first = False
+                completed.append(clip.done)
+            if fade_clip is not None:
+                queue.append(fade_clip)
+        for event in completed:
+            event.set()
+        return report
 
     def output_latency(self) -> float:
         """Seconds between the callback clock and sound leaving the speakers."""
@@ -2187,6 +2319,7 @@ class VoiceMixer:
         active_voices = 0
 
         with self._lock:
+            block_start = self._frame_clock
             for channel, queue in self._queues.items():
                 if not queue:
                     continue
@@ -2195,12 +2328,25 @@ class VoiceMixer:
                 wrote_any = False
                 while cursor < frames and queue:
                     clip = queue[0]
+                    now_sample = block_start + cursor
+                    if (
+                        clip.offset == 0
+                        and clip.start_sample is not None
+                        and clip.start_sample > now_sample
+                    ):
+                        wait_frames = clip.start_sample - now_sample
+                        if wait_frames >= frames - cursor:
+                            break
+                        cursor += wait_frames
+                        continue
                     avail = clip.samples.size - clip.offset
                     step = min(frames - cursor, avail)
                     if step > 0:
                         segment = clip.samples[clip.offset : clip.offset + step]
-                        out[cursor : cursor + step, 0] += segment * gain_l
-                        out[cursor : cursor + step, 1] += segment * gain_r
+                        scale_l = gain_l * clip.gain
+                        scale_r = gain_r * clip.gain
+                        out[cursor : cursor + step, 0] += segment * scale_l
+                        out[cursor : cursor + step, 1] += segment * scale_r
                         clip.offset += step
                         cursor += step
                         wrote_any = True
@@ -2208,6 +2354,7 @@ class VoiceMixer:
                         completed.append(queue.popleft().done)
                 if wrote_any:
                     active_voices += 1
+            self._frame_clock = block_start + max(0, int(frames))
             if active_voices > 0:
                 self._last_audio_at = time.monotonic()
 

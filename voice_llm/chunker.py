@@ -7,16 +7,25 @@ from dataclasses import dataclass
 from typing import Literal
 
 from voice_llm.markup import (
+    CONTROL_TAG_RE,
+    NOTE_CLOSE,
+    NOTE_OPEN,
+    NOTE_OPEN_RE,
     NOTE_RE,
     RAP_CLOSE,
     RAP_OPEN,
+    RAP_OPEN_RE,
     SING_CLOSE,
     SING_OPEN,
+    SING_OPEN_RE,
     emotion_from_tag,
+    parse_control_tag,
+    parse_note_open,
+    parse_sing_open,
 )
 
 SingFlush = Literal["block", "note"]
-SegmentKind = Literal["speech", "sing", "rap"]
+SegmentKind = Literal["speech", "sing", "rap", "note", "control"]
 
 ABBREVIATIONS = {
     "mr",
@@ -42,6 +51,7 @@ HARD_FLUSH = 120
 _TAG_COMPLETE = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)=([^\]]*)\]")
 _TAG_OPEN = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*=[^\]]*$")
 _TAG_NAME = re.compile(r"\[[A-Za-z_]*$")
+_TAG_ATTR_OPEN = re.compile(r"\[(?:sing|rap|note)\s+[^\]]*$", re.IGNORECASE)
 _STRIP_TAGS = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*=[^\]]*\]")
 _RAP_BAR_SEP = re.compile(r"[/\n]+")
 
@@ -52,6 +62,8 @@ class Segment:
     text: str
     emotion: str | None
     index: int
+    target: tuple[str, ...] | None = None
+    bar: int | None = None
 
 
 def _classify_period(text: str, index: int) -> str:
@@ -132,11 +144,11 @@ def _suffix_prefix_len(text: str, marker: str) -> int:
 
 
 def _split_notes(text: str, *, final: bool) -> tuple[list[str], str]:
-    """Split complete ``word(Note,beats)`` tokens off the front of ``text``."""
+    """Split complete ``word(Note,beats)`` or ``_(R,beats)`` tokens off the front of ``text``."""
     notes: list[str] = []
     cursor = 0
     while cursor < len(text):
-        if text[cursor].isspace():
+        if text[cursor].isspace() or text[cursor] == "|":
             cursor += 1
             continue
         match = NOTE_RE.match(text, cursor)
@@ -145,26 +157,31 @@ def _split_notes(text: str, *, final: bool) -> tuple[list[str], str]:
         notes.append(match.group(0))
         cursor = match.end()
     rest = text[cursor:]
-    if final and rest.strip():
-        notes.append(rest.strip())
+    if final and rest.strip().strip("|").strip():
+        notes.append(rest.strip().strip("|").strip())
         rest = ""
     return notes, rest
 
 
 class Chunker:
-    """Accumulate tokens and emit speech, rap, or sing segments.
+    """Accumulate tokens and emit speech, rap, sing, note, or control segments.
 
     ``sing_flush="block"`` waits for ``[/sing]``. ``sing_flush="note"`` emits
     each complete syllable as soon as it arrives. ``[rap]...[/rap]`` flushes
     each ``/``- or newline-delimited bar as soon as it completes.
+    ``[note]...[/note]`` flushes as soon as ``[/note]`` arrives.
     """
 
     def __init__(self, *, sing_flush: SingFlush = "block") -> None:
         self.buf = ""
         self.emotion: str | None = None
         self._count = 0
+        self._spoken_count = 0
         self._in_sing = False
+        self._sing_bar: int | None = None
         self._in_rap = False
+        self._in_note = False
+        self._note_target: tuple[str, ...] | None = None
         self.sing_flush: SingFlush = sing_flush
 
     def push(self, token: str) -> list[Segment]:
@@ -175,36 +192,58 @@ class Chunker:
     def finish(self) -> list[Segment]:
         return self._drain(final=True)
 
-    def _emit(self, kind: SegmentKind, text: str) -> Segment | None:
+    def _emit(
+        self,
+        kind: SegmentKind,
+        text: str,
+        *,
+        target: tuple[str, ...] | None = None,
+        bar: int | None = None,
+    ) -> Segment | None:
         cleaned = text.strip()
         if kind in ("speech", "rap"):
             cleaned = _STRIP_TAGS.sub("", cleaned)
-            for marker in (SING_OPEN, SING_CLOSE, RAP_OPEN, RAP_CLOSE):
+            cleaned = SING_OPEN_RE.sub("", cleaned)
+            cleaned = RAP_OPEN_RE.sub("", cleaned)
+            cleaned = NOTE_OPEN_RE.sub("", cleaned)
+            cleaned = CONTROL_TAG_RE.sub("", cleaned)
+            for marker in (SING_CLOSE, RAP_CLOSE, NOTE_CLOSE):
                 cleaned = re.sub(re.escape(marker), "", cleaned, flags=re.IGNORECASE)
             cleaned = cleaned.strip()
         if not cleaned:
             return None
-        segment = Segment(kind, cleaned, self.emotion, self._count)
+        segment = Segment(kind, cleaned, self.emotion, self._count, target=target, bar=bar)
         self._count += 1
+        if kind in ("speech", "sing", "rap"):
+            self._spoken_count += 1
         return segment
 
     def _inspect_tag(self, buf: str) -> str:
         low = buf.lower()
         if not low.startswith("["):
             return "literal"
-        if low.startswith(SING_OPEN):
+        if parse_sing_open(buf) is not None:
             return "sing"
         if low.startswith(SING_CLOSE):
             return "close_sing"
-        if low.startswith(RAP_OPEN):
+        if RAP_OPEN_RE.match(buf) is not None:
             return "rap"
         if low.startswith(RAP_CLOSE):
             return "close_rap"
+        if parse_note_open(buf) is not None:
+            return "note"
+        if low.startswith(NOTE_CLOSE):
+            return "close_note"
+        if parse_control_tag(buf) is not None:
+            return "control"
         if (
             SING_OPEN.startswith(low)
             or SING_CLOSE.startswith(low)
             or RAP_OPEN.startswith(low)
             or RAP_CLOSE.startswith(low)
+            or NOTE_OPEN.startswith(low)
+            or NOTE_CLOSE.startswith(low)
+            or _TAG_ATTR_OPEN.match(buf) is not None
         ):
             return "wait"
         if _TAG_COMPLETE.match(buf):
@@ -236,6 +275,27 @@ class Chunker:
     def _drain(self, *, final: bool) -> list[Segment]:
         out: list[Segment] = []
         while True:
+            if self._in_note:
+                end = self.buf.lower().find(NOTE_CLOSE)
+                if end < 0:
+                    if final and self.buf.strip():
+                        segment = self._emit("note", self.buf, target=self._note_target)
+                        self.buf = ""
+                        self._in_note = False
+                        self._note_target = None
+                        if segment:
+                            out.append(segment)
+                    return out
+                body = self.buf[:end]
+                self.buf = self.buf[end + len(NOTE_CLOSE) :]
+                target = self._note_target
+                self._in_note = False
+                self._note_target = None
+                segment = self._emit("note", body, target=target)
+                if segment:
+                    out.append(segment)
+                continue
+
             if self._in_sing:
                 if self.sing_flush == "note":
                     if self._drain_notes(out, final=final):
@@ -244,16 +304,20 @@ class Chunker:
                 end = self.buf.lower().find(SING_CLOSE)
                 if end < 0:
                     if final and self.buf.strip():
-                        segment = self._emit("sing", self.buf)
-                        self.buf = ""
+                        bar = self._sing_bar
                         self._in_sing = False
+                        self._sing_bar = None
+                        segment = self._emit("sing", self.buf, bar=bar)
+                        self.buf = ""
                         if segment:
                             out.append(segment)
                     return out
                 body = self.buf[:end]
                 self.buf = self.buf[end + len(SING_CLOSE) :]
+                bar = self._sing_bar
                 self._in_sing = False
-                segment = self._emit("sing", body)
+                self._sing_bar = None
+                segment = self._emit("sing", body, bar=bar)
                 if segment:
                     out.append(segment)
                 continue
@@ -270,18 +334,44 @@ class Chunker:
                         self.buf = ""
                     return out
                 if status == "sing":
-                    self.buf = self.buf[len(SING_OPEN) :]
+                    sing_open = parse_sing_open(self.buf)
+                    assert sing_open is not None
+                    end_idx, bar = sing_open
+                    self.buf = self.buf[end_idx:]
                     self._in_sing = True
+                    self._sing_bar = bar
                     continue
                 if status == "close_sing":
                     self.buf = self.buf[len(SING_CLOSE) :]
                     continue
                 if status == "rap":
-                    self.buf = self.buf[len(RAP_OPEN) :]
+                    rap_match = RAP_OPEN_RE.match(self.buf)
+                    assert rap_match is not None
+                    self.buf = self.buf[rap_match.end() :]
                     self._in_rap = True
                     continue
                 if status == "close_rap":
                     self.buf = self.buf[len(RAP_CLOSE) :]
+                    continue
+                if status == "note":
+                    note_open = parse_note_open(self.buf)
+                    assert note_open is not None
+                    end_idx, target = note_open
+                    self.buf = self.buf[end_idx:]
+                    self._in_note = True
+                    self._note_target = target
+                    continue
+                if status == "close_note":
+                    self.buf = self.buf[len(NOTE_CLOSE) :]
+                    continue
+                if status == "control":
+                    ctrl = parse_control_tag(self.buf)
+                    assert ctrl is not None
+                    end_idx, action = ctrl
+                    self.buf = self.buf[end_idx:]
+                    segment = self._emit("control", action)
+                    if segment:
+                        out.append(segment)
                     continue
                 if status == "tag":
                     self._consume_tag()
@@ -289,7 +379,7 @@ class Chunker:
 
             split = self._next_hold(self.buf)
             region = self.buf if split is None else self.buf[:split]
-            cut = cut_index(region, first=self._count == 0, final=final and split is None)
+            cut = cut_index(region, first=self._spoken_count == 0, final=final and split is None)
             if cut is None:
                 if split is not None and region.strip():
                     pending = self._emit("speech", region)
@@ -310,7 +400,7 @@ class Chunker:
 
     def _emit_notes(self, out: list[Segment], notes: list[str]) -> None:
         for note in notes:
-            segment = self._emit("sing", note)
+            segment = self._emit("sing", note, bar=self._sing_bar)
             if segment:
                 out.append(segment)
 
@@ -322,6 +412,7 @@ class Chunker:
             self._emit_notes(out, notes)
             self.buf = self.buf[close_at + len(SING_CLOSE) :]
             self._in_sing = False
+            self._sing_bar = None
             return True
         hold = 0 if final else _suffix_prefix_len(self.buf.lower(), SING_CLOSE)
         region = self.buf[:-hold] if hold else self.buf
@@ -330,6 +421,7 @@ class Chunker:
         if final:
             self.buf = ""
             self._in_sing = False
+            self._sing_bar = None
             return False
         self.buf = rest + (self.buf[-hold:] if hold else "")
         return False

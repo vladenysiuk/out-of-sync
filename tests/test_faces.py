@@ -158,6 +158,29 @@ def test_show_holds_a_syllable_then_rests() -> None:
     stage.close()
 
 
+def test_reset_head_and_backstage_notes_respect_show_notes() -> None:
+    stage = FaceStage(["Ada", "Bea"], show_notes=True)
+    stage.show("Ada", FaceCue("aa", "happy", 1.1), delay=0, duration=5.0)
+    stage.show("Bea", FaceCue("oh", "calm", 1.0), delay=0, duration=5.0)
+    stage.reset_head("Ada")
+    snap = stage.snapshot()
+    heads = {h["name"]: h for h in snap["heads"]}
+    assert heads["Ada"]["viseme"] == "rest"
+    assert heads["Ada"]["singing"] is False
+    assert heads["Bea"]["viseme"] == "oh"
+    assert heads["Bea"]["singing"] is True
+
+    stage.set_huddling(True)
+    stage.add_note("Ada", "Bea", "Stall him for two bars!")
+    snap2 = stage.snapshot()
+    assert snap2["huddling"] is True
+    assert snap2["notes"] == [{"sender": "Ada", "target": "Bea", "text": "Stall him for two bars!"}]
+
+    hidden = FaceStage(["Ada", "Bea"], show_notes=False)
+    hidden.add_note("Ada", "Bea", "Secret")
+    assert hidden.snapshot()["notes"] == []
+
+
 def test_stage_serves_a_local_vrm(tmp_path) -> None:
     model = tmp_path / "ada.vrm"
     model.write_bytes(b"glTF-vrm")

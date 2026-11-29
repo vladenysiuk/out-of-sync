@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -346,6 +347,7 @@ class FaceStage:
         root: Path | None = None,
         vrm_dir: Path | None = None,
         camera: bool = False,
+        show_notes: bool = True,
     ) -> None:
         wardrobe = props or {}
         for worn in wardrobe.values():
@@ -380,6 +382,9 @@ class FaceStage:
         self._timers: list[Timer] = []
         self._closed = False
         self._listening = False
+        self._huddling = False
+        self._show_notes = bool(show_notes)
+        self._notes: deque[tuple[str, str, str, float]] = deque(maxlen=6)
         self._user_text: str | None = None
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -424,13 +429,25 @@ class FaceStage:
                     }
                 )
             listening = self._listening
+            huddling = self._huddling
             user_text = self._user_text
             you_props = list(self._user_props)
             camera = self._camera
+            notes = (
+                [
+                    {"sender": sender, "target": target, "text": text}
+                    for sender, target, text, created in self._notes
+                    if (now - created) < 20.0
+                ]
+                if self._show_notes
+                else []
+            )
         return {
             "heads": heads,
             "now": time.time(),
             "listening": listening,
+            "huddling": huddling,
+            "notes": notes,
             "user_text": user_text,
             "you": {"name": "You", "props": you_props, "sockets": sockets},
             "camera": camera,
@@ -441,8 +458,35 @@ class FaceStage:
         """Update microphone listening indicator and optional latest user transcript."""
         with self._lock:
             self._listening = active
+            if active:
+                self._huddling = False
             if user_text is not None:
                 self._user_text = user_text
+
+    def set_huddling(self, active: bool) -> None:
+        """Indicate that singers are silently coordinating backstage via ``[note]``."""
+        with self._lock:
+            self._huddling = bool(active)
+
+    def add_note(self, sender: str, target: str, text: str) -> None:
+        """Record a backstage ``[note]`` for optional stage display."""
+        cleaned = " ".join(text.split())
+        if not cleaned:
+            return
+        with self._lock:
+            self._notes.append((sender, target, cleaned, time.monotonic()))
+
+    def reset_head(self, name: str) -> None:
+        """Cancel pending mouth cues on ``name`` alone and return that head to rest."""
+        with self._lock:
+            head = self._head(name)
+            if head is None:
+                return
+            head.generation += 1
+            head.viseme = "rest"
+            head.pitch = None
+            head.singing = False
+            head.timeline = []
 
     def reset_heads(self) -> None:
         """Cancel pending mouth cues and immediately return all heads to rest."""

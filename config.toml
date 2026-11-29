@@ -17,8 +17,10 @@ voice = "prompts/system.txt"
 [chorus]
 names = ["Ada", "Bea", "Cal"]
 voices = ["Samantha", "Cori", "Moira"]
-# Set simultaneous = true (or pass --simultaneous) to have all 3 voices sing at once.
-# simultaneous = true
+# "channels" gives each singer an independent stereo channel with backstage [note] coordination.
+# Set mode = "turns" (or pass --turns) for classic one-at-a-time round-robin turns.
+mode = "channels"
+show_notes = true
 
 [stage]
 enabled = true

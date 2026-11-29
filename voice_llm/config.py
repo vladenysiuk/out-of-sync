@@ -5,6 +5,7 @@ from __future__ import annotations
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from voice_llm.provider import DEFAULT_BASE_URL, DEFAULT_MODEL
 
@@ -37,7 +38,9 @@ class ChatConfig:
     config_path: Path | None = None
     chorus_names: list[str] = field(default_factory=lambda: list(DEFAULT_CHORUS_NAMES))
     chorus_voices: list[str] = field(default_factory=lambda: list(DEFAULT_CHORUS_VOICES))
-    chorus_simultaneous: bool = False
+    chorus_simultaneous: bool = True
+    chorus_mode: Literal["channels", "turns"] = "channels"
+    show_notes: bool = True
     stage_enabled: bool = True
     stage_props: list[tuple[str, str]] = field(default_factory=lambda: list(DEFAULT_STAGE_PROPS))
     stage_models: list[str] | None = None
@@ -82,7 +85,7 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
     prompts = raw.get("system_prompts", DEFAULT_PROMPTS)
     if not isinstance(prompts, dict) or not all(isinstance(v, str) for v in prompts.values()):
         raise ValueError("system_prompts must be a table of name = \"path\"")
-    names, voices, simultaneous = _chorus_roster(raw.get("chorus"))
+    names, voices, simultaneous, chorus_mode, show_notes = _chorus_roster(raw.get("chorus"))
     stage_enabled, stage_props, stage_models, stage_camera = _stage_settings(raw.get("stage"))
     (
         listen_enabled,
@@ -105,6 +108,8 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         chorus_names=names,
         chorus_voices=voices,
         chorus_simultaneous=simultaneous,
+        chorus_mode=chorus_mode,
+        show_notes=show_notes,
         stage_enabled=stage_enabled,
         stage_props=stage_props,
         stage_models=stage_models,
@@ -119,15 +124,31 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
     )
 
 
-def _chorus_roster(section: object) -> tuple[list[str], list[str], bool]:
-    """Names, voices, and mode for the chorus. Lengths must match."""
+def _chorus_roster(
+    section: object,
+) -> tuple[list[str], list[str], bool, Literal["channels", "turns"], bool]:
+    """Names, voices, mode, and backstage note visibility for the chorus."""
     if section is None:
-        return list(DEFAULT_CHORUS_NAMES), list(DEFAULT_CHORUS_VOICES), False
+        return list(DEFAULT_CHORUS_NAMES), list(DEFAULT_CHORUS_VOICES), True, "channels", True
     if not isinstance(section, dict):
         raise ValueError("chorus must be a table")
     names = section.get("names", DEFAULT_CHORUS_NAMES)
     voices = section.get("voices", DEFAULT_CHORUS_VOICES)
-    simultaneous = bool(section.get("simultaneous", False))
+    raw_mode = section.get("mode")
+    if raw_mode is not None:
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in {"channels", "turns"}:
+            raise ValueError('chorus.mode must be "channels" or "turns"')
+        mode: Literal["channels", "turns"] = (
+            "channels" if raw_mode.strip().lower() == "channels" else "turns"
+        )
+        simultaneous = mode == "channels"
+    elif "simultaneous" in section:
+        simultaneous = bool(section.get("simultaneous", False))
+        mode = "channels" if simultaneous else "turns"
+    else:
+        simultaneous = True
+        mode = "channels"
+    show_notes = bool(section.get("show_notes", True))
     if not isinstance(names, list) or not all(isinstance(item, str) and item.strip() for item in names):
         raise ValueError("chorus.names must be a list of strings")
     if not isinstance(voices, list) or not all(isinstance(item, str) and item.strip() for item in voices):
@@ -136,7 +157,7 @@ def _chorus_roster(section: object) -> tuple[list[str], list[str], bool]:
         raise ValueError("chorus.names and chorus.voices must be the same length")
     if not names:
         raise ValueError("chorus needs at least one agent")
-    return list(names), list(voices), simultaneous
+    return list(names), list(voices), simultaneous, mode, show_notes
 
 
 def _stage_settings(section: object) -> tuple[bool, list[tuple[str, str]], list[str] | None, bool]:

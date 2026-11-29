@@ -10,8 +10,9 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Thread
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from voice_llm.channels import run_channels, segments_to_markup
 from voice_llm.chat import _print, _root
 from voice_llm.chunker import Segment
 from voice_llm.config import ChatConfig, apply_overrides, load_config
@@ -26,6 +27,7 @@ from voice_llm.listen import (
 from voice_llm.markup import parse_rap, parse_sing
 from voice_llm.provider import cheaper_inference, load_api_key
 from voice_llm.session import Session
+from voice_llm.stage_log import channel_identity_prompt
 from voice_llm.sing import (
     RAP_BEAT_SECONDS,
     MouthPlan,
@@ -126,53 +128,7 @@ def turn_messages(
 
 def markup_from_segments(segments: list[Segment]) -> str:
     """Rebuild one spoken, rapped, or sung reply from emitted segments."""
-    parts: list[str] = []
-    emotion = next((segment.emotion for segment in segments if segment.emotion), None)
-    if emotion:
-        parts.append(f"[emotion={emotion}] ")
-    active: str | None = None
-
-    def close_active() -> None:
-        nonlocal active
-        if active == "sing":
-            parts.append("[/sing]")
-        elif active == "rap":
-            parts.append("[/rap]")
-        active = None
-
-    for segment in segments:
-        body = segment.text.strip()
-        if not body:
-            continue
-        if segment.kind == "sing":
-            if active != "sing":
-                close_active()
-                if parts and not parts[-1].endswith(" "):
-                    parts.append(" ")
-                parts.append("[sing]")
-                active = "sing"
-            else:
-                parts.append(" ")
-            parts.append(body)
-            continue
-        if segment.kind == "rap":
-            if active != "rap":
-                close_active()
-                if parts and not parts[-1].endswith(" "):
-                    parts.append(" ")
-                parts.append("[rap]")
-                active = "rap"
-            else:
-                parts.append(" / ")
-            parts.append(body)
-            continue
-        close_active()
-        if parts and not parts[-1].endswith(" "):
-            parts.append(" ")
-        parts.append(body)
-
-    close_active()
-    return "".join(parts).strip()
+    return segments_to_markup(segments)
 
 
 def _cues_for_take(segment: Segment, take: Take) -> CueItem:
@@ -263,11 +219,15 @@ def present_cue(
 
 def takes_for(segment: Segment) -> list[Take]:
     """Takes to synthesize for one speech, rap, or sing segment."""
+    if segment.kind in ("note", "control"):
+        return []
     if segment.kind == "sing":
         notes = parse_sing(segment.text)
         if notes:
             return [
-                Take(syllable, pitch_ratio(note_hz(note)), target_seconds(beats), style="sing")
+                Take("_", None, target_seconds(beats), style="rest")
+                if note == "R"
+                else Take(syllable, pitch_ratio(note_hz(note)), target_seconds(beats), style="sing")
                 for syllable, note, beats in notes
             ]
     if segment.kind == "rap":
@@ -298,9 +258,14 @@ def build_agents(config: ChatConfig, root: Path | None = None) -> list[Agent]:
         base_url=config.base_url,
     )
     names = config.chorus_names
+    use_channels = config.chorus_mode == "channels"
     agents: list[Agent] = []
     for name, voice in zip(names, config.chorus_voices, strict=True):
-        system = identity_prompt(base, name, names)
+        system = (
+            channel_identity_prompt(base, name, names)
+            if use_channels
+            else identity_prompt(base, name, names)
+        )
         session = Session(
             provider,
             system_prompt=system,
@@ -421,13 +386,15 @@ async def run_chorus(
     play: Play | None = None,
     mixer: VoiceMixer | None = None,
     simultaneous: bool = False,
+    mode: Literal["channels", "turns"] | None = None,
+    show_notes: bool = True,
     write: Writer = _print,
     max_turns: int = 10,
     max_utterances: int | None = None,
     stage: FaceStage | None = None,
     user_events: asyncio.Queue[UserEvent] | None = None,
 ) -> None:
-    """Run the chorus in round-robin turns or all voices simultaneously.
+    """Run the chorus in 3-channel ensemble mode or classic round-robin turns.
 
     When ``user_events`` is provided, the first captured microphone word
     silences vocalization without cancelling agent sessions; once the full
@@ -438,10 +405,14 @@ async def run_chorus(
     if not agents:
         raise ValueError("chorus needs at least one agent")
 
+    active_mode: Literal["channels", "turns"] = (
+        mode if mode is not None else ("channels" if simultaneous else "turns")
+    )
     owned_mixer = _open_default_mixer(agents) if (play is None and mixer is None) else None
     active_mixer = mixer or owned_mixer
     fallback_play = play or play_wav
     spoken = [0]
+    addressed_ref: list[str | None] = [None]
     unmuted = asyncio.Event()
     unmuted.set()
 
@@ -449,8 +420,8 @@ async def run_chorus(
         remaining = None if max_utterances is None else max(0, max_utterances - spoken[0])
         if remaining == 0:
             return
-        if simultaneous:
-            await _run_simultaneous(
+        if active_mode == "channels":
+            await run_channels(
                 order,
                 chunks,
                 synthesize=synthesize,
@@ -462,6 +433,8 @@ async def run_chorus(
                 stage=stage,
                 spoken_counter=spoken,
                 unmuted=unmuted,
+                show_notes=show_notes,
+                addressed_speaker=addressed_ref[0],
             )
             return
 
@@ -571,12 +544,14 @@ async def run_chorus(
                         write(f"\nyou> {words}\n")
                     chunks.append(("You", words))
                     addressed = pick_addressed_speaker(words, names)
+                    addressed_ref[0] = addressed
                     current_order = _rotate_agents(
                         agents,
                         addressed=addressed,
                         after_speaker=last_speaker,
                     )
                 else:
+                    addressed_ref[0] = None
                     _stage_set_listening(stage, False)
                     current_order = _rotate_agents(agents, after_speaker=last_speaker)
             finally:
@@ -588,99 +563,6 @@ async def run_chorus(
                     and not chorus_task.done()
                 ):
                     chorus_task.cancel()
-
-
-async def _run_simultaneous(
-    agents: list[Agent],
-    chunks: list[tuple[str, str]],
-    *,
-    synthesize: Synthesize,
-    mixer: VoiceMixer | None,
-    play: Play,
-    write: Writer,
-    max_turns: int,
-    max_utterances: int | None,
-    stage: FaceStage | None,
-    spoken_counter: list[int] | None = None,
-    unmuted: asyncio.Event | None = None,
-) -> None:
-    """All agents compose, synthesize, and perform concurrently in each round."""
-    spoken = 0
-    while max_utterances is None or spoken < max_utterances:
-        while unmuted is not None and not unmuted.is_set():
-            await unmuted.wait()
-        limit = len(agents) if max_utterances is None else min(len(agents), max_utterances - spoken)
-        batch = agents[:limit]
-        snapshot = list(chunks)
-        results = await asyncio.gather(
-            *(
-                _sing_simultaneous_voice(
-                    agent,
-                    snapshot,
-                    synthesize=synthesize,
-                    mixer=mixer,
-                    play=play,
-                    write=write,
-                    max_turns=max_turns,
-                    stage=stage,
-                    unmuted=unmuted,
-                )
-                for agent in batch
-            )
-        )
-        for name, text in results:
-            if text:
-                chunks.append((name, text))
-        spoken += len(batch)
-        if spoken_counter is not None:
-            spoken_counter[0] += len(batch)
-
-
-async def _sing_simultaneous_voice(
-    agent: Agent,
-    snapshot: list[tuple[str, str]],
-    *,
-    synthesize: Synthesize,
-    mixer: VoiceMixer | None,
-    play: Play,
-    write: Writer,
-    max_turns: int,
-    stage: FaceStage | None,
-    unmuted: asyncio.Event | None = None,
-) -> tuple[str, str]:
-    utterance = Utterance(agent.name)
-    synth_task = asyncio.create_task(_synthesize(agent.voice, utterance, synthesize))
-    play_task = asyncio.create_task(
-        _play_utterance(utterance, play, mixer=mixer, stage=stage, unmuted=unmuted)
-    )
-    segments: list[Segment] = []
-    printed: list[str] = []
-    try:
-        messages = turn_messages(agent.system_prompt, agent.name, snapshot, max_turns)
-        turn = agent.session.start_messages(messages)
-        async for segment in agent.session.iter_segments(turn):
-            segments.append(segment)
-            printed.append(segment.text)
-            for take in takes_for(segment):
-                queue_take(utterance, segment, take)
-    except asyncio.CancelledError:
-        synth_task.cancel()
-        play_task.cancel()
-        finish_utterance(utterance)
-        await asyncio.gather(synth_task, play_task, return_exceptions=True)
-        if segments:
-            partial = markup_from_segments(segments)
-            if partial:
-                chunks_line = " ".join(printed)
-                write(f"\n{agent.name}> {chunks_line} ...\n")
-        raise
-    finally:
-        finish_utterance(utterance)
-
-    if printed:
-        write(f"\n{agent.name}> {' '.join(printed)}\n")
-    await asyncio.gather(synth_task, play_task)
-    return agent.name, markup_from_segments(segments)
 
 
 async def _speak_rounds(
@@ -979,8 +861,15 @@ async def run_from_config(
     max_utterances: int | None = None,
     simultaneous: bool | None = None,
 ) -> None:
+    active_mode: Literal["channels", "turns"] = (
+        config.chorus_mode
+        if simultaneous is None
+        else ("channels" if simultaneous else "turns")
+    )
+    config.chorus_mode = active_mode
+    config.chorus_simultaneous = active_mode == "channels"
     agents = build_agents(config)
-    use_simultaneous = config.chorus_simultaneous if simultaneous is None else simultaneous
+    use_channels = active_mode == "channels"
     roster = ", ".join(f"{agent.name} ({agent.voice})" for agent in agents)
     _print(f"model {config.model}\n")
     _print(f"agents {roster}\n")
@@ -1040,8 +929,8 @@ async def run_from_config(
                     else "Press Enter to interject, or Ctrl-C to stop.\n"
                 )
                 mode_line = (
-                    f"They perform simultaneously. {hint}"
-                    if use_simultaneous
+                    f"They perform on live channels. {hint}"
+                    if use_channels
                     else f"They perform in turn. {hint}"
                 )
                 _print(mode_line)
@@ -1049,7 +938,9 @@ async def run_from_config(
                     agents,
                     [initial_chunk],
                     mixer=mixer,
-                    simultaneous=use_simultaneous,
+                    simultaneous=use_channels,
+                    mode=active_mode,
+                    show_notes=config.show_notes,
                     max_turns=config.max_turns,
                     max_utterances=max_utterances,
                     stage=stage,
@@ -1076,6 +967,7 @@ def _open_stage(config: ChatConfig) -> FaceStage | None:
         models=config.stage_models,
         root=_root(),
         camera=config.stage_camera,
+        show_notes=config.show_notes,
     )
     url = stage.start()
     _print(f"stage {url}\n")
@@ -1106,10 +998,36 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
     )
     parser.add_argument("--max-utterances", type=int, help="Stop after this many turns.")
     parser.add_argument(
+        "--channels",
         "--simultaneous",
-        action="store_true",
+        dest="chorus_mode",
+        action="store_const",
+        const="channels",
         default=None,
-        help="Have all chorus voices perform simultaneously in stereo.",
+        help="Run all chorus voices on independent stereo channels with backstage notes.",
+    )
+    parser.add_argument(
+        "--turns",
+        dest="chorus_mode",
+        action="store_const",
+        const="turns",
+        help="Run classic one-at-a-time round-robin turns.",
+    )
+    parser.add_argument(
+        "--show-notes",
+        dest="show_notes",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Show silent [note] coordination in terminal and stage (default).",
+    )
+    parser.add_argument(
+        "--hide-notes",
+        "--no-notes",
+        dest="show_notes",
+        action="store_const",
+        const=False,
+        help="Hide backstage [note] messages from terminal and stage.",
     )
     parser.add_argument(
         "--no-faces",
@@ -1155,8 +1073,14 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         system_prompt=args.system,
         max_tokens=args.max_tokens,
     )
-    if args.simultaneous:
+    if args.chorus_mode == "channels":
+        config.chorus_mode = "channels"
         config.chorus_simultaneous = True
+    elif args.chorus_mode == "turns":
+        config.chorus_mode = "turns"
+        config.chorus_simultaneous = False
+    if args.show_notes is not None:
+        config.show_notes = bool(args.show_notes)
     if args.no_stage:
         config.stage_enabled = False
     if args.camera:

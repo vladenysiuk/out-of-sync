@@ -117,3 +117,60 @@ def test_rap_block_flushes_bar_by_bar_as_tokens_stream():
     ]
     assert chunker.finish() == []
     assert parse_rap("one two / three four") == [("one two", None), ("three four", None)]
+
+
+def test_parse_sing_supports_rest_tokens_and_bar_attributes():
+    parsed = parse_sing("_(R,2) hel(C4,0.5) -(0.5) rest(R,1) lo(E4,1)")
+    assert parsed == [
+        ("_", "R", 2.0),
+        ("hel", "C4", 0.5),
+        ("_", "R", 0.5),
+        ("_", "R", 1.0),
+        ("lo", "E4", 1.0),
+    ]
+
+    chunker = Chunker(sing_flush="note")
+    out = []
+    for ch in "[sing bar=2]_(R,1) go(G4,1)[/sing]":
+        out.extend(chunker.push(ch))
+    out.extend(chunker.finish())
+    assert [(s.kind, s.text, s.bar) for s in out] == [
+        ("sing", "_(R,1)", 2),
+        ("sing", "go(G4,1)", 2),
+    ]
+
+
+def test_note_flushes_immediately_on_close_and_parses_recipients():
+    chunker = Chunker(sing_flush="note")
+    assert chunker.push("[note to=Bea,Cal]Stall him ") == []
+    emitted = chunker.push("now![/note] Hello, this is a longer reply")
+    # Note flushes immediately and does not delay first-comma speech flush!
+    assert emitted[0].kind == "note"
+    assert emitted[0].text == "Stall him now!"
+    assert emitted[0].target == ("Bea", "Cal")
+    assert emitted[1].kind == "speech"
+    assert emitted[1].text == "Hello,"
+    tail = chunker.finish()
+    assert tail[-1].text == "this is a longer reply"
+
+    # Broadcast note + [idle] split character-by-character
+    char_chunker = Chunker()
+    char_out = []
+    for ch in "[emotion=excited][note to=all]4 bars C maj[/note] [idle]":
+        char_out.extend(char_chunker.push(ch))
+    char_out.extend(char_chunker.finish())
+    assert [(s.kind, s.text, s.target, s.emotion) for s in char_out] == [
+        ("note", "4 bars C maj", None, "excited"),
+        ("control", "idle", None, "excited"),
+    ]
+
+
+def test_control_tags_hold_drop_and_trail_off_speech():
+    segments = feed("[drop] —oh, never mind.")
+    assert [(s.kind, s.text) for s in segments] == [
+        ("control", "drop"),
+        ("speech", "—oh,"),
+        ("speech", "never mind."),
+    ]
+    assert [(s.kind, s.text) for s in feed("[hold]")] == [("control", "hold")]
+    assert [(s.kind, s.text) for s in feed("[listen]")] == [("control", "idle")]

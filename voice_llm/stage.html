@@ -27,6 +27,21 @@
       min-height: 1.4em;
       color: #b7b3ab;
     }
+    #notes {
+      margin: 0 20px 8px;
+      font-size: 13px;
+      color: #9aa3b5;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    #notes[hidden] {
+      display: none;
+    }
+    .note-line strong {
+      color: #c5cde0;
+      font-weight: 500;
+    }
     #stage-slot {
       flex: 1 1 auto;
       min-height: 0;
@@ -141,6 +156,7 @@
 <body>
   <h1>Chorus</h1>
   <p id="status">Waiting for the singers.</p>
+  <div id="notes" hidden></div>
   <div id="wardrobe"></div>
   <div id="stage-slot">
     <canvas id="stage" aria-label="Chorus faces"></canvas>
@@ -169,6 +185,7 @@
 
     const canvas = document.getElementById("stage");
     const statusEl = document.getElementById("status");
+    const notesEl = document.getElementById("notes");
     const platesEl = document.getElementById("plates");
     const gradient = toonGradient();
 
@@ -267,6 +284,8 @@
       const heads = snapshot.heads || [];
       if (snapshot.listening) return "Listening to you…";
       if (!heads.length) return "Waiting for the singers.";
+      const anySinging = heads.some(function (head) { return !!head.singing; });
+      if (snapshot.huddling && !anySinging) return "Huddling backstage…";
       const singers = heads.map(function (head) {
         const mood = head.emotion ? ", " + head.emotion : "";
         const action = head.singing
@@ -275,6 +294,29 @@
         return head.name + " " + action + mood;
       }).join(" · ");
       return snapshot.user_text ? "You: “" + snapshot.user_text + "” · " + singers : singers;
+    }
+
+    let notesKey = "";
+    function renderNotes(snapshot) {
+      const notes = (snapshot && snapshot.notes) || [];
+      const sig = JSON.stringify(notes);
+      if (sig === notesKey) return;
+      notesKey = sig;
+      notesEl.replaceChildren();
+      if (!notes.length) {
+        notesEl.hidden = true;
+        return;
+      }
+      notesEl.hidden = false;
+      notes.slice(-3).forEach(function (item) {
+        const row = document.createElement("div");
+        row.className = "note-line";
+        const badge = document.createElement("strong");
+        badge.textContent = "[note " + item.sender + " -> " + item.target + "] ";
+        row.appendChild(badge);
+        row.appendChild(document.createTextNode(item.text));
+        notesEl.appendChild(row);
+      });
     }
 
     function layout(count) {
@@ -1262,6 +1304,7 @@
       }
       statusEl.textContent = describe(state);
       statusEl.style.color = state.listening ? "#7fd1ae" : "#b7b3ab";
+      renderNotes(state);
       syncUserProps();
       renderWardrobe();
       maybeAutostartCamera();
