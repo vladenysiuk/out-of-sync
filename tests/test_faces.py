@@ -7,7 +7,19 @@ import pytest
 
 from voice_llm.chorus import Utterance, _play_utterance, parse_args
 from voice_llm.config import load_config
-from voice_llm.faces import DEFAULT_SOCKETS, FaceCue, FaceStage, viseme_for, viseme_for_phoneme
+from voice_llm.faces import (
+    DEFAULT_SOCKETS,
+    GESTURE_NAMES,
+    PROP_MODEL_CATALOG,
+    PROP_NAMES,
+    FaceCue,
+    FaceStage,
+    canonical_gesture,
+    gesture_utterance,
+    viseme_for,
+    viseme_for_phoneme,
+)
+from voice_llm.listen import has_speech_words, normalize_transcript
 from voice_llm.sing import SAMPLE_RATE, MouthPlan, VisemeSpan, VoiceMixer, fit_viseme_spans, samples_to_wav
 
 
@@ -194,6 +206,39 @@ def test_stage_serves_a_local_vrm(tmp_path) -> None:
     assert missing.handle("/models/0.vrm")[0] == 404
 
 
+def test_stage_serves_prop_models_from_cache_or_bundle(tmp_path, monkeypatch) -> None:
+    glasses = b"glTF" + b"glasses-bytes"
+    (tmp_path / "glasses.glb").write_bytes(glasses)
+    stage = FaceStage(["Ada"], prop_dir=tmp_path)
+    status, content_type, body = stage.handle("/prop-models/glasses.glb")
+    assert status == 200
+    assert content_type == "model/gltf-binary"
+    assert body == glasses
+
+    unknown = stage.handle("/prop-models/unknown.glb")
+    assert unknown[0] == 404
+    assert unknown[1].startswith("text/plain")
+    assert unknown[2] == b"prop model not found"
+
+    monkeypatch.setitem(PROP_MODEL_CATALOG, "hat", "")
+    missing = stage.handle("/prop-models/hat.glb")
+    assert missing[0] == 404
+    assert missing[2] == b"prop model not found"
+
+    bundled = stage.handle("/prop-models/top_hat.glb")
+    assert bundled[0] == 200
+    assert bundled[1] == "model/gltf-binary"
+    assert bundled[2][:4] == b"glTF"
+    assert len(bundled[2]) < 30000
+
+    models = stage.snapshot()["prop_models"]
+    assert set(models) == set(PROP_NAMES)
+    assert models["glasses"] == "/prop-models/glasses.glb"
+    assert models["top_hat"] == "/prop-models/top_hat.glb"
+    assert models["beret"] == "/prop-models/beret.glb"
+    assert "crown" not in models
+
+
 def test_stage_settings_round_trip(tmp_path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
@@ -283,6 +328,88 @@ def test_user_props_and_category_slots() -> None:
         "beanie",
         "sunglasses",
     ]
+
+
+def test_gesture_tokens_match_mediapipe_labels() -> None:
+    assert canonical_gesture("Thumb_Up") == "thumb_up"
+    assert canonical_gesture("i_love_you") == "i_love_you"
+    assert gesture_utterance("ILoveYou") == "[gesture: i_love_you]"
+    assert set(GESTURE_NAMES) == {
+        "open_palm",
+        "closed_fist",
+        "thumb_up",
+        "thumb_down",
+        "pointing_up",
+        "victory",
+        "i_love_you",
+    }
+    token = gesture_utterance("Open_Palm")
+    assert has_speech_words(token)
+    assert normalize_transcript(token, ["Ada", "Bea", "Cal"]) == token
+    with pytest.raises(ValueError, match="unknown gesture"):
+        canonical_gesture("wave")
+
+
+async def test_bound_gesture_is_a_user_utterance() -> None:
+    from voice_llm.chorus import _bind_stage_gestures
+    from voice_llm.listen import UserEvent
+
+    stage = FaceStage(["Ada"])
+    events: asyncio.Queue[UserEvent] = asyncio.Queue()
+    _bind_stage_gestures(stage, events)
+    assert stage.on_gesture is not None
+    stage.on_gesture("[gesture: thumb_up]")
+    event = await asyncio.wait_for(events.get(), timeout=1)
+    assert event == UserEvent("utterance", text="[gesture: thumb_up]", source="gesture")
+
+
+def test_gesture_post_emits_a_chat_token() -> None:
+    stage = FaceStage(["Ada"])
+    seen: list[str] = []
+    stage.on_gesture = seen.append
+    status, content_type, body = stage.handle_post("/gesture", b'{"gesture":"Thumb_Down"}')
+    assert status == 200
+    assert content_type.startswith("application/json")
+    assert json.loads(body) == {"gesture": "thumb_down", "text": "[gesture: thumb_down]"}
+    assert seen == ["[gesture: thumb_down]"]
+
+    missing, _, error = stage.handle_post("/gesture", b'{"gesture":"clap"}')
+    assert missing == 400
+    assert "unknown gesture" in json.loads(error)["error"]
+    assert stage.handle_post("/gesture", b"{")[0] == 400
+    assert seen == ["[gesture: thumb_down]"]
+
+
+def test_gesture_post_over_http() -> None:
+    import urllib.error
+    import urllib.request
+
+    stage = FaceStage(["Cal"])
+    seen: list[str] = []
+    stage.on_gesture = seen.append
+    base_url = stage.start(open_browser=False)
+    try:
+        request = urllib.request.Request(
+            f"{base_url}gesture",
+            data=b'{"gesture":"Victory"}',
+            method="POST",
+        )
+        with urllib.request.urlopen(request) as response:
+            payload = json.loads(response.read())
+        assert response.status == 200
+        assert payload["text"] == "[gesture: victory]"
+        assert seen == ["[gesture: victory]"]
+
+        rejected = urllib.request.Request(
+            f"{base_url}gesture",
+            data=b'{"gesture":"clap"}',
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(rejected)
+        assert caught.value.code == 400
+    finally:
+        stage.close()
 
 
 def test_props_post_updates_the_snapshot() -> None:
@@ -491,6 +618,7 @@ def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
         "toLocalArray",
         "faceDepthFrom",
         "computeHeadBasis",
+        "poseFromMatrix",
     ):
         fn_match = re.search(
             rf"(function\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n    \}})",
@@ -552,6 +680,26 @@ def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
           ];
           return this;
         }
+        fromArray(array) {
+          this.elements = Array.from(array);
+          return this;
+        }
+        decompose(position, quaternion, scale) {
+          const te = this.elements;
+          const sx = Math.hypot(te[0], te[1], te[2]) || 1;
+          const sy = Math.hypot(te[4], te[5], te[6]) || 1;
+          const sz = Math.hypot(te[8], te[9], te[10]) || 1;
+          position.set(te[12], te[13], te[14]);
+          scale.set(sx, sy, sz);
+          const rot = new Matrix4();
+          const e = te.slice();
+          e[0] /= sx; e[1] /= sx; e[2] /= sx;
+          e[4] /= sy; e[5] /= sy; e[6] /= sy;
+          e[8] /= sz; e[9] /= sz; e[10] /= sz;
+          rot.elements = e;
+          quaternion.setFromRotationMatrix(rot);
+          return this;
+        }
       },
       Quaternion: class Quaternion {
         constructor(x = 0, y = 0, z = 0, w = 1) { this.x = x; this.y = y; this.z = z; this.w = w; }
@@ -611,6 +759,9 @@ def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
     const _axisY = new THREE.Vector3();
     const _axisX = new THREE.Vector3();
     const _basis = new THREE.Matrix4();
+    const _mpMat = new THREE.Matrix4();
+    const _matPos = new THREE.Vector3();
+    const _matScale = new THREE.Vector3();
     const _targetQuat = new THREE.Quaternion();
     const _inverseQuat = new THREE.Quaternion();
     const _localPoint = new THREE.Vector3();
@@ -693,10 +844,73 @@ def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
       };
     }
 
+    function rotation(yawDeg, pitchDeg, rollDeg) {
+      const ry = yawDeg * Math.PI / 180;
+      const rx = pitchDeg * Math.PI / 180;
+      const rz = rollDeg * Math.PI / 180;
+      const cy = Math.cos(ry), sy = Math.sin(ry);
+      const cx = Math.cos(rx), sx = Math.sin(rx);
+      const cz = Math.cos(rz), sz = Math.sin(rz);
+      const ryM = [
+        [cy, 0, sy],
+        [0, 1, 0],
+        [-sy, 0, cy],
+      ];
+      const rxM = [
+        [1, 0, 0],
+        [0, cx, -sx],
+        [0, sx, cx],
+      ];
+      const rzM = [
+        [cz, -sz, 0],
+        [sz, cz, 0],
+        [0, 0, 1],
+      ];
+      function mul(a, b) {
+        const out = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        for (let r = 0; r < 3; r++) {
+          for (let c = 0; c < 3; c++) {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+          }
+        }
+        return out;
+      }
+      return mul(rzM, mul(rxM, ryM));
+    }
+
+    function poseCase(yawDeg, pitchDeg, rollDeg, tzCm) {
+      poseFromMatrix.ratio = 1;
+      const R = rotation(yawDeg, pitchDeg, rollDeg);
+      const result = {
+        facialTransformationMatrixes: [{
+          data: [
+            R[0][0], R[1][0], R[2][0], 0,
+            R[0][1], R[1][1], R[2][1], 0,
+            R[0][2], R[1][2], R[2][2], 0,
+            0, 0, tzCm, 1,
+          ],
+        }],
+      };
+      const pos = new THREE.Vector3();
+      const quat = new THREE.Quaternion();
+      const width = poseFromMatrix(result, pos, quat);
+      return {
+        width,
+        pos: [pos.x, pos.y, pos.z],
+        quat: [quat.x, quat.y, quat.z, quat.w],
+      };
+    }
+
     print(JSON.stringify({
       frontal: runCase(0, 0, -50),
       rolled: runCase(0, 30, -50),
       yawed: runCase(34, 0, -50),
+      pose: {
+        frontal: poseCase(0, 0, 0, -50),
+        rolled: poseCase(0, 0, 30, -50),
+        yawed: poseCase(34, 0, 0, -50),
+        pitched: poseCase(0, 20, 0, -50),
+      },
     }));
     """
     script = harness.replace("__MODULE_BODY__", json.dumps(module_body)).replace(
@@ -723,5 +937,33 @@ def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
     assert rolled["quat"][2] == pytest.approx(math.sin(math.radians(15)), abs=0.02)
     yawed = out["yawed"]
     assert yawed["quat"][1] == pytest.approx(math.sin(math.radians(17)), abs=0.02)
+
+    pose = out["pose"]
+    widths = [pose[name]["width"] for name in ("frontal", "rolled", "yawed", "pitched")]
+    assert widths == pytest.approx([0.15486, 0.15486, 0.15486, 0.15486], abs=1e-6)
+    for name in ("frontal", "rolled", "yawed", "pitched"):
+        assert math.hypot(*pose[name]["quat"]) == pytest.approx(1.0, abs=1e-6)
+
+    nose = (0.0, 0.03271, 0.05236)
+    def expect(yaw_deg: float, pitch_deg: float, roll_deg: float) -> tuple[float, float, float]:
+        ry, rx, rz = (math.radians(yaw_deg), math.radians(pitch_deg), math.radians(roll_deg))
+        cy, sy = math.cos(ry), math.sin(ry)
+        cx, sx = math.cos(rx), math.sin(rx)
+        cz, sz = math.cos(rz), math.sin(rz)
+        # R = Rz * Rx * Ry, then column-vector, plus camera translation (0, 0, -0.5).
+        x, y, z = nose
+        x, z = cy * x + sy * z, -sy * x + cy * z
+        y, z = cx * y - sx * z, sx * y + cx * z
+        x, y = cz * x - sz * y, sz * x + cz * y
+        return (x, y, z - 0.5)
+
+    assert pose["frontal"]["pos"] == pytest.approx(expect(0, 0, 0), abs=1e-5)
+    assert pose["rolled"]["pos"] == pytest.approx(expect(0, 0, 30), abs=1e-5)
+    assert pose["yawed"]["pos"] == pytest.approx(expect(34, 0, 0), abs=1e-5)
+    assert pose["pitched"]["pos"] == pytest.approx(expect(0, 20, 0), abs=1e-5)
+    assert pose["frontal"]["quat"][3] == pytest.approx(1.0, abs=1e-6)
+    assert pose["rolled"]["quat"][2] == pytest.approx(math.sin(math.radians(15)), abs=1e-5)
+    assert pose["yawed"]["quat"][1] == pytest.approx(math.sin(math.radians(17)), abs=1e-5)
+    assert pose["pitched"]["quat"][0] == pytest.approx(math.sin(math.radians(10)), abs=1e-5)
 
 

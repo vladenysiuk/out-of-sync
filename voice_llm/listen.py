@@ -63,11 +63,11 @@ class VadEvent:
 
 @dataclass(frozen=True)
 class UserEvent:
-    """Unified user input event from microphone VAD/STT or terminal stdin."""
+    """Unified user input from the microphone, the terminal, or a stage gesture."""
 
     kind: Literal["barge_in", "utterance", "eof"]
     text: str = ""
-    source: Literal["mic", "stdin"] = "mic"
+    source: Literal["mic", "stdin", "gesture"] = "mic"
     echoed: bool = False
     ready: asyncio.Event | None = field(default=None, compare=False)
 

@@ -169,6 +169,25 @@ class StageLog:
         return visible[-self.max_notes_per_view :]
 
 
+def performer_identity_prompt(base: str, name: str, names: Sequence[str]) -> str:
+    """Pure performer system prompt when a separate Director model handles coordination."""
+    roster = list(names)
+    try:
+        slot = roster.index(name)
+    except ValueError:
+        slot = 0
+    lane_role, lane_range = _VOCAL_LANES[slot % len(_VOCAL_LANES)]
+    others = [item for item in roster if item != name]
+    who = f"The other members of the trio are {', '.join(others)}. " if others else ""
+    rules = (
+        f"You are {name}. {who}"
+        f"When singing together, your natural vocal register is {lane_role} ({lane_range}). "
+        f"Speak and sing strictly in character as {name}—never include your name prefix or "
+        "backstage jargon, and follow any stage cue or song sheet cleanly."
+    )
+    return base.rstrip() + "\n\n" + rules
+
+
 def channel_identity_prompt(base: str, name: str, names: Sequence[str]) -> str:
     """System prompt equipping ``name`` with an independent voice channel and backstage notes."""
     roster = list(names)

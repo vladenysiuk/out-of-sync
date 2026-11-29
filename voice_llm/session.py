@@ -255,6 +255,41 @@ class Session:
         """Stream ``messages`` without writing them into history."""
         return self._begin(messages, user_text="", extend=False, record=False)
 
+    async def complete_text(self, messages: list[dict]) -> str:
+        """Collect raw text from ``messages`` without ``Chunker`` splitting or tag stripping."""
+        provider = self.provider
+        attempt = 0
+        while True:
+            stats = TurnStats(provider=provider.name, model=provider.model)
+            turn = Turn(user_text="", record=False)
+            self._turn = turn
+            chunks: list[str] = []
+            try:
+                async for text in self._timed_contents(provider, messages, turn, stats):
+                    if turn.cancelled:
+                        break
+                    chunks.append(text)
+                stats.cancelled = turn.cancelled
+                self._finish_stats(stats)
+                return "".join(chunks)
+            except asyncio.CancelledError:
+                stats.cancelled = True
+                self._finish_stats(stats)
+                raise
+            except (FirstTokenTimeout, StallTimeout):
+                if attempt or self.fallback is None or chunks:
+                    self._finish_stats(stats)
+                    raise
+                attempt += 1
+                provider = self.fallback
+            except RetryableStatus as exc:
+                if attempt:
+                    self._finish_stats(stats)
+                    raise
+                attempt += 1
+                delay = exc.retry_after if exc.retry_after is not None else 0.2
+                await asyncio.sleep(min(max(delay, 0.0), MAX_BACKOFF))
+
     def _begin(
         self,
         messages: list[dict],

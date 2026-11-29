@@ -16,6 +16,7 @@ DEFAULT_PROMPTS = {
 
 DEFAULT_CHORUS_NAMES = ["Ada", "Bea", "Cal"]
 DEFAULT_CHORUS_VOICES = ["Samantha", "Cori", "Moira"]
+DEFAULT_DIRECTOR_MODEL = DEFAULT_MODEL
 DEFAULT_STAGE_PROPS = [("Ada", "hat"), ("Bea", "glasses")]
 _FALLBACK_PROP_NAMES = frozenset(
     {"hat", "top_hat", "beanie", "wizard_hat", "beret", "glasses", "sunglasses"}
@@ -40,6 +41,8 @@ class ChatConfig:
     chorus_voices: list[str] = field(default_factory=lambda: list(DEFAULT_CHORUS_VOICES))
     chorus_simultaneous: bool = True
     chorus_mode: Literal["channels", "turns"] = "channels"
+    director_enabled: bool = True
+    director_model: str = DEFAULT_DIRECTOR_MODEL
     show_notes: bool = True
     stage_enabled: bool = True
     stage_props: list[tuple[str, str]] = field(default_factory=lambda: list(DEFAULT_STAGE_PROPS))
@@ -85,7 +88,15 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
     prompts = raw.get("system_prompts", DEFAULT_PROMPTS)
     if not isinstance(prompts, dict) or not all(isinstance(v, str) for v in prompts.values()):
         raise ValueError("system_prompts must be a table of name = \"path\"")
-    names, voices, simultaneous, chorus_mode, show_notes = _chorus_roster(raw.get("chorus"))
+    (
+        names,
+        voices,
+        simultaneous,
+        chorus_mode,
+        director_enabled,
+        director_model,
+        show_notes,
+    ) = _chorus_roster(raw.get("chorus"))
     stage_enabled, stage_props, stage_models, stage_camera = _stage_settings(raw.get("stage"))
     (
         listen_enabled,
@@ -109,6 +120,8 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         chorus_voices=voices,
         chorus_simultaneous=simultaneous,
         chorus_mode=chorus_mode,
+        director_enabled=director_enabled,
+        director_model=director_model,
         show_notes=show_notes,
         stage_enabled=stage_enabled,
         stage_props=stage_props,
@@ -126,10 +139,18 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
 
 def _chorus_roster(
     section: object,
-) -> tuple[list[str], list[str], bool, Literal["channels", "turns"], bool]:
-    """Names, voices, mode, and backstage note visibility for the chorus."""
+) -> tuple[list[str], list[str], bool, Literal["channels", "turns"], bool, str, bool]:
+    """Names, voices, mode, director settings, and backstage visibility for the chorus."""
     if section is None:
-        return list(DEFAULT_CHORUS_NAMES), list(DEFAULT_CHORUS_VOICES), True, "channels", True
+        return (
+            list(DEFAULT_CHORUS_NAMES),
+            list(DEFAULT_CHORUS_VOICES),
+            True,
+            "channels",
+            True,
+            DEFAULT_DIRECTOR_MODEL,
+            True,
+        )
     if not isinstance(section, dict):
         raise ValueError("chorus must be a table")
     names = section.get("names", DEFAULT_CHORUS_NAMES)
@@ -148,6 +169,11 @@ def _chorus_roster(
     else:
         simultaneous = True
         mode = "channels"
+    director_enabled = bool(section.get("director", True))
+    raw_director_model = section.get("director_model", DEFAULT_DIRECTOR_MODEL)
+    if not isinstance(raw_director_model, str) or not raw_director_model.strip():
+        raise ValueError("chorus.director_model must be a non-empty string")
+    director_model = raw_director_model.strip()
     show_notes = bool(section.get("show_notes", True))
     if not isinstance(names, list) or not all(isinstance(item, str) and item.strip() for item in names):
         raise ValueError("chorus.names must be a list of strings")
@@ -157,7 +183,7 @@ def _chorus_roster(
         raise ValueError("chorus.names and chorus.voices must be the same length")
     if not names:
         raise ValueError("chorus needs at least one agent")
-    return list(names), list(voices), simultaneous, mode, show_notes
+    return list(names), list(voices), simultaneous, mode, director_enabled, director_model, show_notes
 
 
 def _stage_settings(section: object) -> tuple[bool, list[tuple[str, str]], list[str] | None, bool]:

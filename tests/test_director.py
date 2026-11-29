@@ -1,0 +1,544 @@
+import asyncio
+import time
+
+import numpy as np
+import pytest
+
+from voice_llm.chorus import Agent, UserEvent, parse_args, run_chorus
+from voice_llm.config import load_config
+from voice_llm.director import (
+    align_sung_bar_to_template,
+    parse_director_plan,
+    parse_lead_sheet_bar,
+)
+from voice_llm.faces import FaceStage
+from voice_llm.provider import Provider
+from voice_llm.session import Session
+from voice_llm.sing import BEAT_SECONDS, SAMPLE_RATE, Take, VoiceMixer, samples_to_wav
+from voice_llm.stage_log import PublicEntry, performer_identity_prompt
+
+
+def _provider(name: str) -> Provider:
+    return Provider(
+        name=name,
+        base_url="http://127.0.0.1",
+        api_key="test",
+        model="fake",
+        include_stream_usage=False,
+        disable_thinking=False,
+    )
+
+
+def _performer(name: str, voice: str, complete, tmp_path) -> Agent:
+    roster = ["Ada", "Bea", "Cal"]
+    system = performer_identity_prompt("Perform.", name, roster)
+    session = Session(
+        _provider(name),
+        system_prompt=system,
+        metrics_path=tmp_path / f"{name}.jsonl",
+        complete=complete,
+        sing_flush="note",
+    )
+    return Agent(name, voice, session, system)
+
+
+def _director_session(complete, tmp_path) -> Session:
+    return Session(
+        _provider("director"),
+        system_prompt="",
+        metrics_path=tmp_path / "director.jsonl",
+        complete=complete,
+    )
+
+
+def _const_wav(duration_sec: float, amp: float) -> bytes:
+    n = max(1, int(round(duration_sec * SAMPLE_RATE)))
+    return samples_to_wav(np.full(n, amp, dtype=np.float32), SAMPLE_RATE)
+
+
+def test_parse_director_plan_and_lead_sheet_resilience():
+    names = ["Ada", "Bea", "Cal"]
+
+    # Handles markdown fences + trailing comma
+    plan = parse_director_plan(
+        '```json\n{"action": "interject", "speaker": "ada", "interjector": "BEA", "cue": "stop her",}\n```',
+        names,
+        fallback_speaker="Cal",
+    )
+    assert plan.action == "interject"
+    assert plan.speaker == "Ada"
+    assert plan.interjector == "Bea"
+
+    # Malformed output falls back gracefully to rotation speaker
+    fallback = parse_director_plan("not json at all", names, fallback_speaker="Bea")
+    assert fallback.action == "speak"
+    assert fallback.speaker == "Bea"
+
+    # Yield disallowed on beat 0 or when can_yield=False
+    no_yield = parse_director_plan(
+        '{"action": "yield"}',
+        names,
+        fallback_speaker="Cal",
+        can_yield=True,
+        beats_since_user=0,
+    )
+    assert no_yield.action == "speak"
+    assert no_yield.speaker == "Cal"
+
+    # Plain words distribute cleanly across 4 beats; off-beat singer durations snap to template
+    bar_tmpl = parse_lead_sheet_bar("boughs of holly")
+    assert sum(b for _w, b in bar_tmpl) == pytest.approx(4.0)
+
+    snapped = align_sung_bar_to_template(
+        [("boughs", "E4", 1.0), ("of", "F4", 1.0), ("holly", "G4", 3.5)],
+        [("boughs", 1.0), ("of", 1.0), ("holly", 2.0)],
+    )
+    assert snapped == [("boughs", "E4", 1.0), ("of", "F4", 1.0), ("holly", "G4", 2.0)]
+
+
+@pytest.mark.asyncio
+async def test_director_speak_wakes_only_selected_girl_and_prefetches_during_playback(tmp_path):
+    """Only the chosen speaker is called, and Beat 2 is planned while Beat 1's audio is still playing."""
+    called = {"Ada": 0, "Bea": 0, "Cal": 0}
+    director_call_times: list[float] = []
+    bea_audio_done_at: float = 0.0
+
+    dir_step = 0
+
+    async def director_fn(_prov, _messages, _turn):
+        nonlocal dir_step
+        dir_step += 1
+        director_call_times.append(time.monotonic())
+        if dir_step == 1:
+            yield '{"action": "speak", "speaker": "Bea", "cue": "explain tuna FMV"}'
+        else:
+            yield '{"action": "speak", "speaker": "Cal", "cue": "joke about the empty can"}'
+
+    async def ada(_prov, _m, _t):
+        called["Ada"] += 1
+        yield "Should never be called!"
+
+    async def bea(_prov, _m, _t):
+        called["Bea"] += 1
+        yield "We report fair market value on payday."
+
+    async def cal(_prov, _m, _t):
+        called["Cal"] += 1
+        yield "Great, because I already ate the receipt."
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", bea, tmp_path),
+        _performer("Cal", "Moira", cal, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    printed: list[str] = []
+    chunks = [("You", "How do taxes work on tuna?")]
+
+    def slow_play(_wav: bytes) -> None:
+        nonlocal bea_audio_done_at
+        time.sleep(0.20)
+        if bea_audio_done_at == 0.0:
+            bea_audio_done_at = time.monotonic()
+
+    await asyncio.wait_for(
+        run_chorus(
+            agents,
+            chunks,
+            director=director,
+            synthesize=lambda _take, _v: _const_wav(0.2, 0.3),
+            play=slow_play,
+            mode="channels",
+            show_notes=True,
+            write=printed.append,
+            max_utterances=2,
+        ),
+        timeout=5,
+    )
+
+    # Zero wasted calls to Ada!
+    assert called == {"Ada": 0, "Bea": 1, "Cal": 1}
+    assert [s for s, _ in chunks] == ["You", "Bea", "Cal"]
+    # Beat 2 Director call started BEFORE Bea's 200ms audio playback finished!
+    assert len(director_call_times) == 2
+    assert director_call_times[1] < bea_audio_done_at
+    assert "[director -> Bea]" in "".join(printed)
+
+
+@pytest.mark.asyncio
+async def test_director_interject_cuts_speaker_politely_and_truncates_transcript(tmp_path):
+    """Scheduled interjection cuts off speaker mid-sentence without waking the 3rd girl."""
+    cal_called = 0
+
+    async def director_fn(_prov, _m, _t):
+        yield '{"action":"interject","speaker":"Ada","interjector":"Bea","after_words":4,"cue":"stop spoiler"}'
+
+    async def ada(_prov, _m, _t):
+        yield "We bought him a giant birthday cake. It is hidden inside the garage."
+
+    async def bea(_prov, messages, _t):
+        assert "giant birthday cake" in messages[1]["content"]
+        yield "Ada, stop spoiling the surprise!"
+
+    async def cal(_prov, _m, _t):
+        nonlocal cal_called
+        cal_called += 1
+        yield "Never called!"
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", bea, tmp_path),
+        _performer("Cal", "Moira", cal, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    mixer = VoiceMixer(["Ada", "Bea", "Cal"], open_stream=False)
+    stage = FaceStage(["Ada", "Bea", "Cal"])
+    printed: list[str] = []
+    chunks = [("You", "What are you planning?")]
+    stop_pump = asyncio.Event()
+
+    async def pump() -> None:
+        while not stop_pump.is_set():
+            mixer.mix_block(1024)
+            await asyncio.sleep(0.015)
+
+    pumper = asyncio.create_task(pump())
+    try:
+        await asyncio.wait_for(
+            run_chorus(
+                agents,
+                chunks,
+                director=director,
+                synthesize=lambda _take, _v: _const_wav(0.75, 0.4),
+                mixer=mixer,
+                mode="channels",
+                write=printed.append,
+                max_utterances=2,
+                stage=stage,
+            ),
+            timeout=5,
+        )
+    finally:
+        stop_pump.set()
+        await pumper
+
+    assert cal_called == 0
+    ada_line = next(text for speaker, text in chunks if speaker == "Ada")
+    bea_line = next(text for speaker, text in chunks if speaker == "Bea")
+    assert "garage" not in ada_line
+    assert "stop spoiling" in bea_line
+    assert "[Ada yielded politely]" in "".join(printed)
+
+
+@pytest.mark.asyncio
+async def test_director_sing_locks_all_three_voices_to_bar_1_despite_network_skew(tmp_path):
+    """Bar-1 rendezvous waits for slow network singers so all 3 voices enter on the exact same frame."""
+
+    async def director_fn(_prov, _m, _t):
+        yield (
+            '{"action":"sing","title":"Deck the Halls","key":"C major",'
+            '"bars":["Deck(1) the(1) halls(1) with(1)","boughs(1) of(1) holly(2)"],'
+            '"roles":{"Ada":"melody C4-G4","Bea":"high thirds E4-B4","Cal":"bass G3-C4"}}'
+        )
+
+    async def ada(_prov, _m, _t):
+        # Fast stream (10ms)
+        await asyncio.sleep(0.01)
+        yield "[sing bar=1]Deck(G4,1) the(F4,1) halls(E4,1) with(D4,1)[/sing] [sing bar=2]boughs(C4,1) of(D4,1) holly(E4,2)[/sing]"
+
+    async def bea(_prov, _m, _t):
+        # Medium stream (80ms) + slight beat typo (3 instead of 2) snapped by template!
+        await asyncio.sleep(0.08)
+        yield "[sing bar=1]Deck(B4,1) the(A4,1) halls(G4,1) with(F4,1)[/sing] [sing bar=2]boughs(E4,1) of(F4,1) holly(G4,3)[/sing]"
+
+    async def cal(_prov, _m, _t):
+        # Slow stream (240ms — longer than old 220ms pre-roll!)
+        await asyncio.sleep(0.24)
+        yield "[sing bar=1]Deck(C4,1) the(B3,1) halls(C4,1) with(G3,1)[/sing] [sing bar=2]boughs(A3,1) of(G3,1) holly(C4,2)[/sing]"
+
+    def fake_synth(take: Take, voice: str) -> bytes:
+        dur = take.seconds if take.seconds is not None else 0.2
+        # Distinct amplitude per channel: Ada (left=-0.45), Bea (center=0), Cal (right=+0.45)
+        amp = 0.5 if voice == "Samantha" else (0.0 if voice == "Cori" else 0.5)
+        return _const_wav(dur, amp)
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", bea, tmp_path),
+        _performer("Cal", "Moira", cal, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    mixer = VoiceMixer(["Ada", "Bea", "Cal"], open_stream=False)
+    chunks = [("You", "Sing Deck the Halls!")]
+    blocks: list[np.ndarray] = []
+    stop_pump = asyncio.Event()
+
+    async def pump() -> None:
+        while not stop_pump.is_set():
+            blocks.append(mixer.mix_block(1024))
+            await asyncio.sleep(0.005)
+
+    pumper = asyncio.create_task(pump())
+    try:
+        await asyncio.wait_for(
+            run_chorus(
+                agents,
+                chunks,
+                director=director,
+                synthesize=fake_synth,
+                mixer=mixer,
+                mode="channels",
+                write=lambda _s: None,
+                max_utterances=3,
+            ),
+            timeout=5,
+        )
+    finally:
+        stop_pump.set()
+        await pumper
+
+    # Bea's holly(G4,3) was snapped cleanly to holly(G4,2)!
+    bea_sung = next(text for speaker, text in chunks if speaker == "Bea")
+    assert "holly(G4,2)" in bea_sung
+
+    # Verify Ada (panned left) and Cal (panned right, 240ms slower LLM!) started on the EXACT SAME SAMPLE!
+    audio = np.concatenate(blocks, axis=0)
+    first_left = int(np.flatnonzero(np.abs(audio[:, 0]) > 0.05)[0])
+    first_right = int(np.flatnonzero(np.abs(audio[:, 1]) > 0.05)[0])
+    assert first_left == first_right
+    # And right at that exact start sample, left and right energy match (both Ada and Cal active together!)
+    assert abs(float(audio[first_left, 0]) - float(audio[first_right, 1])) < 1e-4
+
+
+@pytest.mark.asyncio
+async def test_director_yield_stops_echo_loops_and_resumes_on_next_user_utterance(tmp_path):
+    """Director can yield after wrapping up a thought instead of looping goodnights forever."""
+    dir_calls = 0
+    paused = asyncio.Event()
+
+    async def director_fn(_prov, messages, _t):
+        nonlocal dir_calls
+        dir_calls += 1
+        user_txt = messages[1]["content"]
+        if "Encore!" in user_txt:
+            yield '{"action":"speak","speaker":"Bea","cue":"accept encore"}'
+            return
+        if dir_calls == 1:
+            yield '{"action":"speak","speaker":"Ada","cue":"say goodnight once"}'
+        else:
+            paused.set()
+            yield '{"action":"yield","cue":"goodnight landed"}'
+
+    async def ada(_prov, _m, _t):
+        yield "Goodnight everyone!"
+
+    async def bea(_prov, _m, _t):
+        yield "One more song coming right up!"
+
+    async def cal(_prov, _m, _t):
+        yield "Unused"
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", bea, tmp_path),
+        _performer("Cal", "Moira", cal, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    events: asyncio.Queue[UserEvent] = asyncio.Queue()
+    chunks = [("You", "Wrap up the show")]
+
+    task = asyncio.create_task(
+        run_chorus(
+            agents,
+            chunks,
+            director=director,
+            synthesize=lambda _take, _v: _const_wav(0.05, 0.2),
+            play=lambda _w: None,
+            mode="channels",
+            write=lambda _s: None,
+            user_events=events,
+        )
+    )
+    await asyncio.wait_for(paused.wait(), timeout=2.0)
+    await asyncio.sleep(0.08)
+    # Confirm they stopped after ONE goodnight instead of looping!
+    assert chunks == [("You", "Wrap up the show"), ("Ada", "Goodnight everyone!")]
+
+    # Now user speaks again -> resumes cleanly, then EOF stops session
+    await events.put(UserEvent("utterance", "Encore!"))
+    for _ in range(30):
+        if ("Bea", "One more song coming right up!") in chunks:
+            break
+        await asyncio.sleep(0.05)
+    await events.put(UserEvent("eof"))
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert ("Bea", "One more song coming right up!") in chunks
+
+
+def test_director_config_cli_and_pure_performer_prompt(tmp_path):
+    sys_prompt = performer_identity_prompt("Base.", "Ada", ["Ada", "Bea", "Cal"])
+    assert "[note" not in sys_prompt
+    assert "[idle]" not in sys_prompt
+
+    cfg_default, _, _ = parse_args([])
+    assert cfg_default.director_enabled is True
+    assert cfg_default.director_model == "qwen-3-14b"
+
+    cfg_custom, _, _ = parse_args(["--director-model", "fast-conductor", "--no-director"])
+    assert cfg_custom.director_enabled is False
+    assert cfg_custom.director_model == "fast-conductor"
+
+    toml_file = tmp_path / "d.toml"
+    toml_file.write_text('[chorus]\ndirector = false\ndirector_model = "mini-dir"\n')
+    loaded = load_config(toml_file, tmp_path)
+    assert loaded.director_enabled is False
+    assert loaded.director_model == "mini-dir"
+
+
+def test_spaced_lead_sheet_and_continuation_cue_blocks_premature_pause():
+    """Real Shchedryk edge cases: space before (beats), (1-2) range, and 'run it again' anti-hang guard."""
+    bar1 = parse_lead_sheet_bar("Shchedryk (R,1)Shchedryk (R,1) Shchedryvochka (1-2)")
+    bar2 = parse_lead_sheet_bar("Prilo (1) Tila (1) Lesty (1) Wojka (1)")
+    assert bar1 == [("Shchedryk", 1.0), ("Shchedryk", 1.0), ("Shchedryvochka", 2.0)]
+    assert bar2 == [("Prilo", 1.0), ("Tila", 1.0), ("Lesty", 1.0), ("Wojka", 1.0)]
+
+    # Even if Director outputs yield right after "Run it again from my bar", it must NOT pause!
+    recent = [
+        PublicEntry("You", "Sing the full song!", 0),
+        PublicEntry("Cal", "Run it again from my bar and I'll hold the low end clean.", 1),
+        PublicEntry("Bea", "And hold that C sharp on Lesty!", 2),
+    ]
+    blocked = parse_director_plan(
+        '{"action": "yield", "cue": "feedback session concluded"}',
+        ["Ada", "Bea", "Cal"],
+        fallback_speaker="Ada",
+        can_yield=True,
+        beats_since_user=2,
+        recent_public=recent,
+    )
+    assert blocked.action == "speak"
+    assert blocked.speaker == "Ada"
+
+    # Direct clarifying question to user DOES allow yield so user can answer
+    question = [
+        PublicEntry("You", "Sing Shchedryk", 0),
+        PublicEntry("Ada", "Do you want Ukrainian lyrics or English translation?", 1),
+    ]
+    allowed = parse_director_plan(
+        '{"action": "yield", "cue": "waiting for user clarification"}',
+        ["Ada", "Bea", "Cal"],
+        fallback_speaker="Bea",
+        can_yield=True,
+        beats_since_user=1,
+        recent_public=question,
+    )
+    assert allowed.action == "yield"
+
+
+@pytest.mark.asyncio
+async def test_five_turn_lookahead_caps_at_five_ahead_and_barge_in_discards_buffered_turns(tmp_path):
+    """Producer generates up to 5 turns ahead of vocalized audio; barge-in drops unplayed turns."""
+    generated_turns = 0
+    seen_speculative: list[str] = []
+    sixth_generated = asyncio.Event()
+    order = ["Ada", "Bea", "Cal"]
+
+    dir_step = 0
+
+    async def director_fn(_prov, messages, _t):
+        nonlocal dir_step
+        pick = order[dir_step % 3]
+        dir_step += 1
+        if dir_step == 1 and "New topic!" in messages[1]["content"]:
+            yield '{"action":"speak","speaker":"Cal","cue":"answer new topic"}'
+            return
+        if "New topic!" in messages[1]["content"]:
+            yield '{"action":"speak","speaker":"Cal","cue":"answer new topic"}'
+            return
+        yield f'{{"action":"speak","speaker":"{pick}","cue":"turn {dir_step}"}}'
+
+    async def performer_fn(_prov, messages, _t):
+        nonlocal generated_turns
+        user_prompt = messages[1]["content"]
+        if "New topic!" in user_prompt:
+            yield "Switching to the new topic right away!"
+            return
+        generated_turns += 1
+        idx = generated_turns
+        seen_speculative.append(user_prompt)
+        if idx == 6:
+            sixth_generated.set()
+        yield f"Speculative line number {idx} spoken here."
+
+    agents = [
+        _performer("Ada", "Samantha", performer_fn, tmp_path),
+        _performer("Bea", "Cori", performer_fn, tmp_path),
+        _performer("Cal", "Moira", performer_fn, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    mixer = VoiceMixer(["Ada", "Bea", "Cal"], open_stream=False)
+    events: asyncio.Queue[UserEvent] = asyncio.Queue()
+    printed: list[str] = []
+    chunks = [("You", "Start riffing")]
+
+    # Pump mixer slowly so Turn 1 stays actively playing while Producer fills lookahead buffer!
+    pump_fast = False
+    stop_pump = asyncio.Event()
+
+    async def pump() -> None:
+        while not stop_pump.is_set():
+            mixer.mix_block(512 if not pump_fast else 4096)
+            await asyncio.sleep(0.04 if not pump_fast else 0.005)
+
+    pumper = asyncio.create_task(pump())
+    task = asyncio.create_task(
+        run_chorus(
+            agents,
+            chunks,
+            director=director,
+            synthesize=lambda _take, _v: _const_wav(2.0, 0.3),
+            mixer=mixer,
+            mode="channels",
+            write=printed.append,
+            user_events=events,
+        )
+    )
+
+    try:
+        # Wait until Turn 1 (vocalizing) + 5 lookahead turns (Turns 2..6) have generated!
+        await asyncio.wait_for(sixth_generated.wait(), timeout=3.0)
+        await asyncio.sleep(0.08)
+
+        # 1. Exact cap: 1 playing + 5 ahead = 6 generated; Turn 7 has NOT started!
+        assert generated_turns == 6
+        assert dir_step == 6
+
+        # 2. Speculative continuity: Turn 6's prompt already saw Turn 5's speculative text!
+        assert "Speculative line number 5 spoken here." in seen_speculative[5]
+
+        # 3. Print-on-playback: Turns 2..6 have NOT been printed to terminal or added to chunks!
+        terminal_now = "".join(printed)
+        assert "Speculative line number 1" in terminal_now
+        assert "Speculative line number 2" not in terminal_now
+        assert len(chunks) == 1  # Turn 1 still playing!
+
+        # 4. User barges in mid-Turn 1 -> Turns 2..6 are flushed and NEVER enter chunks!
+        pump_fast = True
+        await events.put(UserEvent("utterance", "New topic!"))
+        for _ in range(40):
+            if any("Switching to the new topic" in text for _s, text in chunks):
+                break
+            await asyncio.sleep(0.03)
+        await events.put(UserEvent("eof"))
+        await asyncio.wait_for(task, timeout=3.0)
+    finally:
+        stop_pump.set()
+        await pumper
+
+    # Unplayed buffered turns 2..6 never leaked into audible transcript!
+    for forbidden in ("line number 2", "line number 3", "line number 4", "line number 5", "line number 6"):
+        assert all(forbidden not in text for _s, text in chunks)
+    assert ("You", "New topic!") in chunks
+    assert ("Cal", "Switching to the new topic right away!") in chunks
+

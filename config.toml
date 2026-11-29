@@ -17,9 +17,13 @@ voice = "prompts/system.txt"
 [chorus]
 names = ["Ada", "Bea", "Cal"]
 voices = ["Samantha", "Cori", "Moira"]
-# "channels" gives each singer an independent stereo channel with backstage [note] coordination.
+# "channels" gives each singer an independent stereo channel.
 # Set mode = "turns" (or pass --turns) for classic one-at-a-time round-robin turns.
 mode = "channels"
+# Separate fast backstage Conductor model coordinates turns, cut-ins, and song lead sheets
+# so the singers focus purely on performing instead of passing backstage notes.
+director = true
+director_model = "gpt-6.2-sol"
 show_notes = true
 
 [stage]

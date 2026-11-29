@@ -22,7 +22,7 @@ import time
 import urllib.request
 import webbrowser
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,6 +37,26 @@ _USER_PROP_KEYS = frozenset({"you", "me"})
 _ALL_TARGETS = frozenset({"all", "everyone"})
 DEFAULT_PROPS = (("Ada", "hat"), ("Bea", "glasses"))
 
+# MediaPipe GestureRecognizer labels, stored as chat tokens ``[gesture: name]``.
+GESTURE_NAMES = (
+    "open_palm",
+    "closed_fist",
+    "thumb_up",
+    "thumb_down",
+    "pointing_up",
+    "victory",
+    "i_love_you",
+)
+_GESTURE_FROM_LABEL = {
+    "openpalm": "open_palm",
+    "closedfist": "closed_fist",
+    "thumbup": "thumb_up",
+    "thumbdown": "thumb_down",
+    "pointingup": "pointing_up",
+    "victory": "victory",
+    "iloveyou": "i_love_you",
+}
+
 # Official CC0 VRoid Studio beta sample models.
 VRM_CATALOG: dict[str, str] = {
     "vita": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vita.vrm",
@@ -45,8 +65,20 @@ VRM_CATALOG: dict[str, str] = {
 }
 DEFAULT_VRM_ORDER = ("vita", "shibu", "shino")
 
+# CC0 prop meshes. ``top_hat`` and ``beret`` ship as bundled files under voice_llm/props.
+PROP_MODEL_CATALOG: dict[str, str] = {
+    "wizard_hat": "https://grab3d.com/dl/wizard-hat/wizard-hat.glb",
+    "hat": "https://grab3d.com/dl/fedora/fedora.glb",
+    "beanie": "https://cdn.3dassets.dev/assets/27164/v1/model.glb",
+    "glasses": "https://grab3d.com/dl/glasses/glasses.glb",
+    "sunglasses": "https://grab3d.com/dl/sunglasses/sunglasses.glb",
+}
+_BUNDLED_PROPS = ("top_hat", "beret")
+
 _MODEL_ROUTE_RE = re.compile(r"^/models/(\d+)\.vrm$")
+_PROP_MODEL_ROUTE_RE = re.compile(r"^/prop-models/([a-z0-9_]+)\.glb$")
 _VRM_DOWNLOAD_LOCK = Lock()
+_PROP_DOWNLOAD_LOCK = Lock()
 
 
 _TRANSIENT_SOCKET_ERRNOS = frozenset(
@@ -141,6 +173,66 @@ def load_vrm_bytes(
         try:
             urllib.request.urlretrieve(url, tmp)
             tmp.replace(target)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    return target.read_bytes()
+
+
+def _prop_cache_dir(override: Path | None = None) -> Path:
+    if override is not None:
+        folder = override.expanduser()
+    else:
+        env_dir = os.environ.get("VOICE_LLM_PROP_DIR")
+        folder = (
+            Path(env_dir).expanduser()
+            if env_dir
+            else Path.home() / ".cache" / "voice_llm" / "props"
+        )
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _bundled_prop_path(prop: str) -> Path:
+    return Path(__file__).with_name("props") / f"{prop}.glb"
+
+
+def prop_model_urls() -> dict[str, str]:
+    """Public routes for props that have a remote model or a bundled ``.glb``."""
+    urls: dict[str, str] = {}
+    for name in (*HAT_NAMES, *EYEWEAR_NAMES):
+        if name in PROP_MODEL_CATALOG or name in _BUNDLED_PROPS:
+            urls[name] = f"/prop-models/{name}.glb"
+    return urls
+
+
+def load_prop_bytes(prop: str, *, cache_dir: Path | None = None) -> bytes:
+    """Resolve a stage prop to cached, bundled, or downloaded ``.glb`` bytes."""
+    if prop not in PROP_NAMES:
+        raise FileNotFoundError(f"prop model {prop!r} was not found")
+
+    folder = _prop_cache_dir(cache_dir)
+    target = folder / f"{prop}.glb"
+    if target.is_file():
+        return target.read_bytes()
+
+    bundled = _bundled_prop_path(prop)
+    if bundled.is_file():
+        return bundled.read_bytes()
+
+    url = PROP_MODEL_CATALOG.get(prop) or ""
+    if not url:
+        raise FileNotFoundError(f"prop model {prop!r} was not found")
+
+    with _PROP_DOWNLOAD_LOCK:
+        if target.is_file():
+            return target.read_bytes()
+        tmp = folder / f".{prop}.glb.{threading.get_ident()}.part"
+        try:
+            urllib.request.urlretrieve(url, tmp)
+            tmp.replace(target)
+        except Exception as exc:
+            raise FileNotFoundError(f"prop model {prop!r} was not found") from exc
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
@@ -258,6 +350,20 @@ def viseme_for(text: str) -> str:
     return "rest"
 
 
+def canonical_gesture(name: str) -> str:
+    """Map a MediaPipe label or snake_case name to a known gesture id."""
+    compact = "".join(char for char in name.strip().lower() if char.isalnum())
+    found = _GESTURE_FROM_LABEL.get(compact)
+    if found is None:
+        raise ValueError(f"unknown gesture {name!r}")
+    return found
+
+
+def gesture_utterance(name: str) -> str:
+    """Chat token for one confirmed static hand pose."""
+    return f"[gesture: {canonical_gesture(name)}]"
+
+
 def group_props(entries: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
     """Group ``(singer, prop)`` rows for valid stage accessories."""
     grouped: dict[str, list[str]] = {}
@@ -346,6 +452,7 @@ class FaceStage:
         models: Sequence[str] | None = None,
         root: Path | None = None,
         vrm_dir: Path | None = None,
+        prop_dir: Path | None = None,
         camera: bool = False,
         show_notes: bool = True,
     ) -> None:
@@ -370,6 +477,7 @@ class FaceStage:
         self._user_props = user_props
         self._root = root
         self._vrm_dir = vrm_dir
+        self._prop_dir = prop_dir
         self._heads = [
             _Head(
                 name=name,
@@ -388,6 +496,7 @@ class FaceStage:
         self._user_text: str | None = None
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self.on_gesture: Callable[[str], None] | None = None
 
     def snapshot(self) -> dict:
         """JSON-ready heads, VRM routes, 3D sockets, and prop names."""
@@ -452,6 +561,7 @@ class FaceStage:
             "you": {"name": "You", "props": you_props, "sockets": sockets},
             "camera": camera,
             "prop_catalog": {"hats": list(HAT_NAMES), "eyewear": list(EYEWEAR_NAMES)},
+            "prop_models": prop_model_urls(),
         }
 
     def set_listening(self, active: bool, *, user_text: str | None = None) -> None:
@@ -523,11 +633,20 @@ class FaceStage:
                 except FileNotFoundError:
                     return 404, "text/plain; charset=utf-8", b"model not found"
                 return 200, "model/gltf-binary", data
+        prop_match = _PROP_MODEL_ROUTE_RE.match(clean)
+        if prop_match is not None:
+            try:
+                data = load_prop_bytes(prop_match.group(1), cache_dir=self._prop_dir)
+            except FileNotFoundError:
+                return 404, "text/plain; charset=utf-8", b"prop model not found"
+            return 200, "model/gltf-binary", data
         return 404, "text/plain; charset=utf-8", b"not found"
 
     def handle_post(self, path: str, body: bytes) -> tuple[int, str, bytes]:
-        """Change who wears a hat or glasses. ``/props`` returns the new snapshot."""
+        """Change wardrobe props, or accept one confirmed hand gesture."""
         clean = urlsplit(path).path
+        if clean == "/gesture":
+            return self._handle_gesture(body)
         if clean != "/props":
             return 404, "text/plain; charset=utf-8", b"not found"
         try:
@@ -550,6 +669,27 @@ class FaceStage:
         except ValueError as exc:
             return 400, "application/json", json.dumps({"error": str(exc)}).encode()
         return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_gesture(self, body: bytes) -> tuple[int, str, bytes]:
+        """Validate one pose and hand its chat token to ``on_gesture``."""
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict):
+            return 400, "application/json", json.dumps({"error": "gesture body must be an object"}).encode()
+        name = payload.get("gesture")
+        if not isinstance(name, str):
+            return 400, "application/json", json.dumps({"error": "gesture must be a string"}).encode()
+        try:
+            token = gesture_utterance(name)
+            gesture = canonical_gesture(name)
+        except ValueError as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}).encode()
+        callback = self.on_gesture
+        if callback is not None:
+            callback(token)
+        return 200, "application/json", json.dumps({"gesture": gesture, "text": token}).encode()
 
     def set_prop(
         self,

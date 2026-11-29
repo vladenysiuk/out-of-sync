@@ -16,6 +16,7 @@ from voice_llm.channels import run_channels, segments_to_markup
 from voice_llm.chat import _print, _root
 from voice_llm.chunker import Segment
 from voice_llm.config import ChatConfig, apply_overrides, load_config
+from voice_llm.director import run_directed_channels
 from voice_llm.listen import (
     MicListener,
     UserEvent,
@@ -27,7 +28,7 @@ from voice_llm.listen import (
 from voice_llm.markup import parse_rap, parse_sing
 from voice_llm.provider import cheaper_inference, load_api_key
 from voice_llm.session import Session
-from voice_llm.stage_log import channel_identity_prompt
+from voice_llm.stage_log import channel_identity_prompt, performer_identity_prompt
 from voice_llm.sing import (
     RAP_BEAT_SECONDS,
     MouthPlan,
@@ -261,11 +262,12 @@ def build_agents(config: ChatConfig, root: Path | None = None) -> list[Agent]:
     use_channels = config.chorus_mode == "channels"
     agents: list[Agent] = []
     for name, voice in zip(names, config.chorus_voices, strict=True):
-        system = (
-            channel_identity_prompt(base, name, names)
-            if use_channels
-            else identity_prompt(base, name, names)
-        )
+        if use_channels and config.director_enabled:
+            system = performer_identity_prompt(base, name, names)
+        elif use_channels:
+            system = channel_identity_prompt(base, name, names)
+        else:
+            system = identity_prompt(base, name, names)
         session = Session(
             provider,
             system_prompt=system,
@@ -275,6 +277,24 @@ def build_agents(config: ChatConfig, root: Path | None = None) -> list[Agent]:
         )
         agents.append(Agent(name, voice, session, system))
     return agents
+
+
+def build_director(config: ChatConfig, root: Path | None = None) -> Session | None:
+    """Build the dedicated backstage Director session when enabled in ``channels`` mode."""
+    if config.chorus_mode != "channels" or not config.director_enabled:
+        return None
+    folder = root or _root()
+    provider = cheaper_inference(
+        load_api_key(folder / "hosts.env"),
+        model=config.director_model,
+        base_url=config.base_url,
+    )
+    return Session(
+        provider,
+        system_prompt="",
+        max_tokens=320,
+        max_turns=config.max_turns,
+    )
 
 
 def _open_default_mixer(agents: list[Agent]) -> VoiceMixer | None:
@@ -353,7 +373,11 @@ def _silence_chorus(
     agents: list[Agent],
     mixer: VoiceMixer | None,
     stage: FaceStage | None,
+    *,
+    director: Session | None = None,
 ) -> None:
+    if director is not None:
+        director.cancel()
     for agent in agents:
         agent.session.cancel()
     if mixer is not None:
@@ -382,6 +406,8 @@ async def run_chorus(
     agents: list[Agent],
     chunks: list[tuple[str, str]],
     *,
+    director: Session | None = None,
+    recycle: bool = False,
     synthesize: Synthesize = synthesize_take,
     play: Play | None = None,
     mixer: VoiceMixer | None = None,
@@ -421,6 +447,25 @@ async def run_chorus(
         if remaining == 0:
             return
         if active_mode == "channels":
+            if director is not None:
+                await run_directed_channels(
+                    list(agents),
+                    director,
+                    chunks,
+                    synthesize=synthesize,
+                    mixer=active_mixer,
+                    play=fallback_play,
+                    write=write,
+                    max_turns=max_turns,
+                    max_utterances=remaining,
+                    stage=stage,
+                    spoken_counter=spoken,
+                    unmuted=unmuted,
+                    show_notes=show_notes,
+                    addressed_speaker=addressed_ref[0],
+                    can_yield=(user_events is not None and max_utterances is None and not recycle),
+                )
+                return
             await run_channels(
                 order,
                 chunks,
@@ -517,7 +562,7 @@ async def run_chorus(
 
                 last_before = _last_agent_speaker(chunks, agents)
                 chorus_task.cancel()
-                _silence_chorus(agents, active_mixer, stage)
+                _silence_chorus(agents, active_mixer, stage, director=director)
                 await asyncio.gather(chorus_task, return_exceptions=True)
                 chorus_task = None
                 unmuted.set()
@@ -869,9 +914,12 @@ async def run_from_config(
     config.chorus_mode = active_mode
     config.chorus_simultaneous = active_mode == "channels"
     agents = build_agents(config)
+    director = build_director(config)
     use_channels = active_mode == "channels"
     roster = ", ".join(f"{agent.name} ({agent.voice})" for agent in agents)
     _print(f"model {config.model}\n")
+    if director is not None:
+        _print(f"director {config.director_model}\n")
     _print(f"agents {roster}\n")
     if config.listen_enabled:
         guards = ["silero vad"]
@@ -887,6 +935,8 @@ async def run_from_config(
         asyncio.to_thread(warmup_voices, [agent.voice for agent in agents]),
         *(agent.session.warmup() for agent in agents),
     ]
+    if director is not None:
+        warmups.append(director.warmup())
     if config.listen_enabled:
         warmups.append(
             asyncio.to_thread(warmup_listener, config.stt_model, config.stt_quantization)
@@ -898,6 +948,7 @@ async def run_from_config(
             if mixer.device_name:
                 _print(f"output {mixer.device_name} ({mixer.sample_rate} Hz)\n")
             user_events: asyncio.Queue[UserEvent] = asyncio.Queue()
+            _bind_stage_gestures(stage, user_events)
             mic = _open_mic_listener(config, user_events, mixer)
             stdin_reader = _make_stdin_reader()
             stdin_task: asyncio.Task | None = None
@@ -923,10 +974,11 @@ async def run_from_config(
                     stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
                 mixer.sync_output_device()
 
+                gesture_hint = " Camera gestures count as lines." if stage is not None else ""
                 hint = (
-                    "Speak or press Enter to interject, or Ctrl-C to stop.\n"
+                    f"Speak or press Enter to interject, or Ctrl-C to stop.{gesture_hint}\n"
                     if mic is not None
-                    else "Press Enter to interject, or Ctrl-C to stop.\n"
+                    else f"Press Enter to interject, or Ctrl-C to stop.{gesture_hint}\n"
                 )
                 mode_line = (
                     f"They perform on live channels. {hint}"
@@ -937,6 +989,8 @@ async def run_from_config(
                 await run_chorus(
                     agents,
                     [initial_chunk],
+                    director=director,
+                    recycle=config.recycle,
                     mixer=mixer,
                     simultaneous=use_channels,
                     mode=active_mode,
@@ -954,6 +1008,21 @@ async def run_from_config(
     finally:
         if stage is not None:
             stage.close()
+
+
+def _bind_stage_gestures(stage: FaceStage | None, events: asyncio.Queue[UserEvent]) -> None:
+    """Deliver a confirmed camera pose into the same queue as a spoken line."""
+    if stage is None:
+        return
+    loop = asyncio.get_running_loop()
+
+    def on_gesture(token: str) -> None:
+        loop.call_soon_threadsafe(
+            events.put_nowait,
+            UserEvent("utterance", text=token, source="gesture"),
+        )
+
+    stage.on_gesture = on_gesture
 
 
 def _open_stage(config: ChatConfig) -> FaceStage | None:
@@ -1012,6 +1081,25 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         action="store_const",
         const="turns",
         help="Run classic one-at-a-time round-robin turns.",
+    )
+    parser.add_argument(
+        "--director",
+        dest="director_enabled",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Use dedicated backstage Director model for coordination (default).",
+    )
+    parser.add_argument(
+        "--no-director",
+        dest="director_enabled",
+        action="store_const",
+        const=False,
+        help="Disable Director model and fall back to peer [note] coordination.",
+    )
+    parser.add_argument(
+        "--director-model",
+        help="Model id for backstage Director, overriding config.toml.",
     )
     parser.add_argument(
         "--show-notes",
@@ -1079,6 +1167,10 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
     elif args.chorus_mode == "turns":
         config.chorus_mode = "turns"
         config.chorus_simultaneous = False
+    if args.director_enabled is not None:
+        config.director_enabled = bool(args.director_enabled)
+    if args.director_model is not None:
+        config.director_model = args.director_model
     if args.show_notes is not None:
         config.show_notes = bool(args.show_notes)
     if args.no_stage:

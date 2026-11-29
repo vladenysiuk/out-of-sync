@@ -141,6 +141,22 @@
       text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
       pointer-events: none;
     }
+    #gesture-badge {
+      position: absolute;
+      left: 8px;
+      top: 8px;
+      z-index: 3;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(20, 22, 28, 0.82);
+      color: #e8fff4;
+      font-size: 12px;
+      letter-spacing: 0.01em;
+      pointer-events: none;
+    }
+    #gesture-badge[hidden] {
+      display: none;
+    }
   </style>
   <script type="importmap">
   {
@@ -167,12 +183,14 @@
       <video id="cam" playsinline autoplay muted></video>
       <canvas id="ar" aria-hidden="true"></canvas>
     </div>
+    <div id="gesture-badge" hidden></div>
     <div class="pip-name">You</div>
   </div>
   <script type="module">
     import * as THREE from "three";
     import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
     import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
     import { VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
 
     const EYE_LINE = 1.35;
@@ -413,10 +431,12 @@
 
     function disposeObject(object) {
       object.traverse(function (child) {
+        if (child.userData && child.userData.sharedAsset) return;
         if (child.geometry) child.geometry.dispose();
         if (child.material) {
           const materials = Array.isArray(child.material) ? child.material : [child.material];
           materials.forEach(function (material) {
+            if (material.userData && material.userData.sharedAsset) return;
             if (material.map) material.map.dispose();
             material.dispose();
           });
@@ -551,7 +571,7 @@
       const bridge = sockets.nose_bridge || [0, 0, 0];
       const leftEar = sockets.left_ear || [-0.55, 0.05, -0.42];
       const rightEar = sockets.right_ear || [0.55, 0.05, -0.42];
-      const y = bridge[1] + 0.1;
+      const y = bridge[1];
       const z = bridge[2] + 0.06;
       [-0.2, 0.2].forEach(function (x) {
         const ring = new THREE.Mesh(
@@ -618,28 +638,125 @@
       }).join(";");
     }
 
+    const PROP_FIT = {
+      glasses: { kind: "eyewear", width: 1.05, yOffset: 0, rotationY: 0 },
+      sunglasses: { kind: "eyewear", width: 1.05, yOffset: 0, rotationY: 0 },
+      beanie: { kind: "hat", width: 1.18, sink: 0.10, tiltX: -0.06 },
+      hat: { kind: "hat", width: 1.95, sink: 0.10, tiltX: -0.08 },
+      wizard_hat: { kind: "hat", width: 2.35, sink: 0.12, tiltX: -0.10 },
+      top_hat: { kind: "hat", width: 1.55, sink: 0.10, tiltX: -0.10 },
+      beret: { kind: "hat", width: 1.35, sink: 0.08, tiltX: -0.12, tiltZ: 0.18 },
+    };
+    const propTemplates = new Map();
+
+    function propModelUrl(prop) {
+      const models = (state && state.prop_models) || {};
+      return models[prop] || "";
+    }
+
+    function normalizePropTemplate(root, fit) {
+      const wrapper = new THREE.Group();
+      wrapper.name = "propTemplate";
+      const pivot = new THREE.Group();
+      wrapper.add(pivot);
+      if (fit.rotationY) root.rotation.y = fit.rotationY;
+      pivot.add(root);
+      pivot.updateMatrixWorld(true);
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      let box = new THREE.Box3().setFromObject(pivot);
+      box.getSize(size);
+      pivot.scale.setScalar(fit.width / Math.max(size.x, 1e-4));
+      pivot.updateMatrixWorld(true);
+      box = new THREE.Box3().setFromObject(pivot);
+      box.getSize(size);
+      box.getCenter(center);
+      if (fit.kind === "eyewear") {
+        const opticalY = box.min.y + size.y * 0.52;
+        const frameZ = box.max.z - size.z * 0.08;
+        pivot.position.set(-center.x, -opticalY, -frameZ);
+      } else {
+        pivot.position.set(-center.x, -box.min.y - (fit.sink || 0.1), -center.z);
+      }
+      root.traverse(function (child) {
+        if (child.isMesh) child.userData.sharedAsset = true;
+      });
+      return wrapper;
+    }
+
+    function ensurePropTemplate(prop) {
+      if (propTemplates.has(prop)) return propTemplates.get(prop);
+      const url = propModelUrl(prop);
+      if (!url) return Promise.resolve(null);
+      const pending = new Promise(function (resolve) {
+        loader.load(url, function (gltf) {
+          const fit = PROP_FIT[prop] || { kind: "hat", width: 1.2, sink: 0.1 };
+          resolve(normalizePropTemplate(gltf.scene, fit));
+        }, undefined, function () {
+          resolve(null);
+        });
+      });
+      propTemplates.set(prop, pending);
+      return pending;
+    }
+
+    function placeFittedProp(object, prop, sockets, hairLift) {
+      const fit = PROP_FIT[prop] || { kind: "hat", width: 1.2, sink: 0.1, tiltX: -0.1 };
+      if (fit.kind === "eyewear") {
+        const bridge = sockets.nose_bridge || [0, 0, 0];
+        object.position.set(bridge[0], bridge[1] + (fit.yOffset || 0), bridge[2] + 0.03);
+        object.rotation.set(0, 0, 0);
+      } else {
+        const crown = sockets.crown || [0, 0.55, -0.32];
+        object.position.set(crown[0], crown[1] + (hairLift || 0), crown[2]);
+        object.rotation.set(fit.tiltX == null ? -0.1 : fit.tiltX, 0, fit.tiltZ || 0);
+      }
+      object.traverse(function (child) {
+        if (child !== object) child.renderOrder = 1;
+      });
+    }
+
     function rebuildProps(slot, head, tint) {
       const rig = slot.rig;
       if (!rig) return;
       const props = head.props || [];
       const sockets = head.sockets || {};
-      const key = props.join("|") + ":" + (rig.userData.hairLift || 0).toFixed(3) + ":" + socketStamp(sockets);
+      const modelKey = props.map(function (prop) {
+        return propModelUrl(prop) ? "1" : "0";
+      }).join("");
+      const key = props.join("|") + ":" + (rig.userData.hairLift || 0).toFixed(3) + ":" + socketStamp(sockets) + ":" + modelKey;
       if (key === slot.propsKey) return;
       slot.propsKey = key;
+      slot.propEpoch = (slot.propEpoch || 0) + 1;
+      const epoch = slot.propEpoch;
       clearProps(rig);
       const colorIndex = slots.indexOf(slot);
       const color = tint != null
         ? tint
         : PALETTE[((colorIndex % PALETTE.length) + PALETTE.length) % PALETTE.length];
       props.forEach(function (prop) {
+        let standIn = null;
         if (HAT_NAMES.indexOf(prop) >= 0) {
-          const hat = hatMesh(prop, color);
+          standIn = hatMesh(prop, color);
           const crown = sockets.crown || [0, 0.55, -0.32];
-          hat.position.set(crown[0], crown[1] + (rig.userData.hairLift || 0), crown[2]);
-          rig.add(hat);
+          standIn.position.set(crown[0], crown[1] + (rig.userData.hairLift || 0), crown[2]);
+          rig.add(standIn);
         } else if (EYEWEAR_NAMES.indexOf(prop) >= 0) {
-          rig.add(eyewearMesh(prop, sockets));
+          standIn = eyewearMesh(prop, sockets);
+          rig.add(standIn);
         }
+        if (!standIn || !propModelUrl(prop)) return;
+        const worn = prop;
+        ensurePropTemplate(worn).then(function (template) {
+          if (!template || slot.propEpoch !== epoch || !slot.rig) return;
+          const clone = template.clone(true);
+          placeFittedProp(clone, worn, sockets, rig.userData.hairLift || 0);
+          if (standIn.parent === rig) {
+            rig.remove(standIn);
+            disposeObject(standIn);
+          }
+          rig.add(clone);
+        });
       });
       rig.traverse(function (child) {
         if (child !== rig) child.renderOrder = 1;
@@ -842,9 +959,33 @@
       sunglasses: "Sunglasses",
     };
     const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+    const GESTURE_MODEL = "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task";
     const VISION_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm";
+    const GESTURE_IDS = {
+      Open_Palm: "open_palm",
+      Closed_Fist: "closed_fist",
+      Thumb_Up: "thumb_up",
+      Thumb_Down: "thumb_down",
+      Pointing_Up: "pointing_up",
+      Victory: "victory",
+      ILoveYou: "i_love_you",
+    };
+    const GESTURE_LABELS = {
+      open_palm: "Open palm",
+      closed_fist: "Fist",
+      thumb_up: "Thumbs up",
+      thumb_down: "Thumbs down",
+      pointing_up: "Point up",
+      victory: "Peace",
+      i_love_you: "I love you",
+    };
+    const GESTURE_EMA_ALPHA = 0.35;
+    const GESTURE_CONFIRM = 0.5;
+    const GESTURE_MARGIN = 0.08;
+    const GESTURE_RELEASE = 0.35;
 
     const pipEl = document.getElementById("pip");
+    const gestureBadge = document.getElementById("gesture-badge");
     const camVideo = document.getElementById("cam");
     const arCanvas = document.getElementById("ar");
     const wardrobeEl = document.getElementById("wardrobe");
@@ -853,6 +994,25 @@
     const arRenderer = new THREE.WebGLRenderer({ canvas: arCanvas, antialias: true, alpha: true });
     arRenderer.setClearColor(0x000000, 0);
     arRenderer.outputColorSpace = THREE.SRGBColorSpace;
+    arRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+
+    function useRoomEnvironment(gl, targetScene) {
+      let pmrem = null;
+      let room = null;
+      try {
+        pmrem = new THREE.PMREMGenerator(gl);
+        room = new RoomEnvironment();
+        targetScene.environment = pmrem.fromScene(room, 0.04).texture;
+      } catch (err) {
+        // The stage still renders if image-based lighting fails to compile.
+      } finally {
+        if (room) room.dispose();
+        if (pmrem) pmrem.dispose();
+      }
+    }
+    useRoomEnvironment(renderer, scene);
+    useRoomEnvironment(arRenderer, arScene);
+
     arScene.add(new THREE.AmbientLight(0xfff4ea, 0.85));
     const arKey = new THREE.DirectionalLight(0xfff7ee, 2.0);
     arKey.position.set(0.4, 1.2, 1.6);
@@ -862,20 +1022,86 @@
     userRig.name = "userRig";
     userRig.visible = false;
     arScene.add(userRig);
-    const occluder = new THREE.Mesh(
+    const cranium = new THREE.Mesh(
       new THREE.SphereGeometry(0.5, 28, 20),
       new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true })
     );
-    occluder.scale.set(0.82, 0.86, 0.7);
-    occluder.position.set(0, -0.08, -0.48);
-    occluder.renderOrder = -1;
-    occluder.frustumCulled = false;
-    userRig.add(occluder);
+    cranium.scale.set(0.54, 0.62, 0.58);
+    cranium.position.set(0, 0.18, -0.46);
+    cranium.renderOrder = -1;
+    cranium.frustumCulled = false;
+    userRig.add(cranium);
     const propsGroup = new THREE.Group();
     propsGroup.name = "socketRig";
     propsGroup.userData.hairLift = 0.1;
     userRig.add(propsGroup);
-    const userSlot = { rig: propsGroup, propsKey: "" };
+    const userSlot = { rig: propsGroup, propsKey: "", propEpoch: 0 };
+    let faceOccluder = null;
+    let faceOccluderPositions = null;
+
+    function buildFaceOccluder(connections) {
+      if (!connections || connections.length < 3 || faceOccluder) return;
+      const triangles = [];
+      for (let i = 0; i + 2 < connections.length; i += 3) {
+        const edges = [connections[i], connections[i + 1], connections[i + 2]];
+        const starts = [];
+        const ends = [];
+        for (let e = 0; e < 3; e++) {
+          const edge = edges[e];
+          starts.push(edge.start != null ? edge.start : edge[0]);
+          ends.push(edge.end != null ? edge.end : edge[1]);
+        }
+        const first = starts[0];
+        const second = ends[0];
+        let third = null;
+        for (let e = 1; e < 3; e++) {
+          if (starts[e] === second) third = ends[e];
+          else if (ends[e] === second) third = starts[e];
+        }
+        if (third == null || third === first || third === second) continue;
+        triangles.push(first, second, third);
+      }
+      if (!triangles.length) return;
+      const geometry = new THREE.BufferGeometry();
+      faceOccluderPositions = new Float32Array(468 * 3);
+      geometry.setAttribute("position", new THREE.BufferAttribute(faceOccluderPositions, 3));
+      geometry.setIndex(triangles);
+      faceOccluder = new THREE.Mesh(
+        geometry,
+        new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true, side: THREE.DoubleSide })
+      );
+      faceOccluder.renderOrder = -1;
+      faceOccluder.frustumCulled = false;
+      faceOccluder.visible = false;
+      arScene.add(faceOccluder);
+    }
+
+    function updateFaceOccluder(landmarks, noseZ, width) {
+      if (!faceOccluder || !faceOccluderPositions || !landmarks || landmarks.length < 468) return;
+      const noseLm = landmarks[168] || landmarks[0];
+      const noseDepth = Math.max(0.05, Math.abs(noseZ));
+      const tan = Math.tan(THREE.MathUtils.degToRad(arCamera.fov) / 2);
+      const aspect = arCamera.aspect || (4 / 3);
+      const noseRel = noseLm.z || 0;
+      const pos = faceOccluderPositions;
+      for (let i = 0; i < 468; i++) {
+        const lm = landmarks[i] || noseLm;
+        const z = -noseDepth + ((lm.z || 0) - noseRel) * width;
+        const az = Math.abs(z);
+        let x = (lm.x - 0.5) * 2 * az * tan * aspect;
+        let y = -(lm.y - 0.5) * 2 * az * tan;
+        let zz = z;
+        const len = Math.hypot(x, y, zz) || 1;
+        x += (x / len) * 0.004;
+        y += (y / len) * 0.004;
+        zz += (zz / len) * 0.004;
+        pos[i * 3] = x;
+        pos[i * 3 + 1] = y;
+        pos[i * 3 + 2] = zz;
+      }
+      faceOccluder.geometry.attributes.position.needsUpdate = true;
+      faceOccluder.visible = true;
+    }
 
     const _nose = new THREE.Vector3();
     const _crown = new THREE.Vector3();
@@ -889,6 +1115,9 @@
     const _axisY = new THREE.Vector3();
     const _axisX = new THREE.Vector3();
     const _basis = new THREE.Matrix4();
+    const _mpMat = new THREE.Matrix4();
+    const _matPos = new THREE.Vector3();
+    const _matScale = new THREE.Vector3();
     const _targetQuat = new THREE.Quaternion();
     const _inverseQuat = new THREE.Quaternion();
     const _localPoint = new THREE.Vector3();
@@ -904,6 +1133,16 @@
     let lastFaceAt = 0;
     let lastVideoTime = -1;
     let detectStamp = 0;
+    let visionTick = 0;
+    let gestureRecognizer = null;
+    let gestureRecognizerPromise = null;
+    let gestureError = "";
+    const gestureEma = { none: 0 };
+    Object.keys(GESTURE_IDS).forEach(function (label) {
+      gestureEma[GESTURE_IDS[label]] = 0;
+    });
+    let gestureLatched = "";
+    let gestureBadgeTimer = 0;
     let wardrobeKey = "";
 
     function resizePip() {
@@ -960,6 +1199,50 @@
       return -Math.abs(meters);
     }
 
+    const LIVE_SOCKETS = {
+      nose_bridge: [0, -0.042, 0],
+      crown: [0, 0.52, -0.30],
+      left_ear: [-0.50, -0.058, -0.468],
+      right_ear: [0.50, -0.058, -0.468],
+    };
+
+    function poseFromMatrix(result, outPos, outQuat) {
+      const matrices = result && result.facialTransformationMatrixes;
+      if (!matrices || !matrices.length || !matrices[0].data || matrices[0].data.length < 16) return 0;
+      _mpMat.fromArray(matrices[0].data);
+      const te = _mpMat.elements;
+      if (Math.abs(te[14]) >= 2.5) {
+        te[12] *= 0.01;
+        te[13] *= 0.01;
+        te[14] *= 0.01;
+      }
+      _mpMat.decompose(_matPos, outQuat, _matScale);
+      outQuat.normalize();
+      const scale = Math.abs(_matScale.x) > 1e-8 ? _matScale.x : 1;
+      outPos.set(0, 0.03271, 0.05236).multiplyScalar(scale).applyQuaternion(outQuat).add(_matPos);
+      const baseWidth = 0.15486 * scale;
+      if (poseFromMatrix.ratio == null) poseFromMatrix.ratio = 1;
+      const forwardZ = 1 - 2 * (outQuat.x * outQuat.x + outQuat.y * outQuat.y);
+      const landmarks = result.faceLandmarks && result.faceLandmarks[0];
+      if (Math.abs(forwardZ) > 0.85 && landmarks && landmarks.length >= 478) {
+        const left = landmarks[468];
+        const right = landmarks[473];
+        if (left && right && left.x != null && right.x != null) {
+          const depth = Math.max(0.05, Math.abs(outPos.z));
+          const tan = Math.tan(THREE.MathUtils.degToRad(arCamera.fov) / 2);
+          const aspect = arCamera.aspect || (4 / 3);
+          const dx = (right.x - left.x) * 2 * depth * tan * aspect;
+          const dy = -(right.y - left.y) * 2 * depth * tan;
+          const ipd = Math.hypot(dx, dy);
+          if (ipd > 0.02 && ipd < 0.12) {
+            const ratio = Math.min(1.14, Math.max(0.88, ipd / 0.063));
+            poseFromMatrix.ratio += (ratio - poseFromMatrix.ratio) * 0.08;
+          }
+        }
+      }
+      return baseWidth * poseFromMatrix.ratio;
+    }
+
     function computeHeadBasis(result, earSpan, upSpan) {
       let usedMatrix = false;
       const matrices = result.facialTransformationMatrixes;
@@ -1005,6 +1288,10 @@
 
     function loadLandmarker() {
       return import("@mediapipe/tasks-vision").then(function (vision) {
+        const FaceLandmarker = vision.FaceLandmarker;
+        if (FaceLandmarker && FaceLandmarker.FACE_LANDMARKS_TESSELATION) {
+          buildFaceOccluder(FaceLandmarker.FACE_LANDMARKS_TESSELATION);
+        }
         return vision.FilesetResolver.forVisionTasks(VISION_WASM).then(function (files) {
           const options = {
             runningMode: "VIDEO",
@@ -1038,6 +1325,138 @@
       return landmarkerPromise;
     }
 
+    function resetGestureHold() {
+      Object.keys(gestureEma).forEach(function (key) { gestureEma[key] = 0; });
+      gestureLatched = "";
+      window.clearTimeout(gestureBadgeTimer);
+      gestureBadge.hidden = true;
+    }
+
+    function showGestureBadge(name) {
+      gestureBadge.textContent = GESTURE_LABELS[name] || name;
+      gestureBadge.hidden = false;
+      window.clearTimeout(gestureBadgeTimer);
+      gestureBadgeTimer = window.setTimeout(function () {
+        gestureBadge.hidden = true;
+      }, 900);
+    }
+
+    function postGesture(name) {
+      fetch("/gesture", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gesture: name }),
+      }).catch(function () {});
+    }
+
+    function updateGestureEma(categories) {
+      const sample = { none: 0 };
+      Object.keys(gestureEma).forEach(function (key) {
+        if (key !== "none") sample[key] = 0;
+      });
+      (categories || []).forEach(function (cat) {
+        if (!cat || !cat.categoryName) return;
+        const id = cat.categoryName === "None" ? "none" : GESTURE_IDS[cat.categoryName];
+        if (!id || !Object.prototype.hasOwnProperty.call(sample, id)) return;
+        sample[id] = Math.max(sample[id], cat.score || 0);
+      });
+      Object.keys(sample).forEach(function (id) {
+        const prev = gestureEma[id] || 0;
+        gestureEma[id] = prev + GESTURE_EMA_ALPHA * (sample[id] - prev);
+      });
+    }
+
+    function leadingGesture() {
+      let best = "";
+      let bestScore = 0;
+      let second = 0;
+      Object.keys(GESTURE_IDS).forEach(function (label) {
+        const id = GESTURE_IDS[label];
+        const score = gestureEma[id] || 0;
+        if (score > bestScore) {
+          second = bestScore;
+          bestScore = score;
+          best = id;
+        } else if (score > second) {
+          second = score;
+        }
+      });
+      return { name: best, score: bestScore, second: second };
+    }
+
+    function considerGesture(categories) {
+      updateGestureEma(categories);
+      const lead = leadingGesture();
+      if (gestureLatched) {
+        if ((gestureEma[gestureLatched] || 0) >= GESTURE_RELEASE) return;
+        gestureLatched = "";
+      }
+      if (!lead.name) return;
+      if (
+        lead.score >= GESTURE_CONFIRM
+        && lead.score - lead.second >= GESTURE_MARGIN
+        && lead.score > (gestureEma.none || 0)
+      ) {
+        gestureLatched = lead.name;
+        showGestureBadge(lead.name);
+        postGesture(lead.name);
+      }
+    }
+
+    function loadGestureRecognizer() {
+      return import("@mediapipe/tasks-vision").then(function (vision) {
+        return vision.FilesetResolver.forVisionTasks(VISION_WASM).then(function (files) {
+          const options = { runningMode: "VIDEO", numHands: 1 };
+          return vision.GestureRecognizer.createFromOptions(files, {
+            baseOptions: { modelAssetPath: GESTURE_MODEL, delegate: "GPU" },
+            ...options,
+          }).catch(function () {
+            return vision.GestureRecognizer.createFromOptions(files, {
+              baseOptions: { modelAssetPath: GESTURE_MODEL, delegate: "CPU" },
+              ...options,
+            });
+          });
+        });
+      });
+    }
+
+    function ensureGestureRecognizer() {
+      if (gestureRecognizer) return Promise.resolve(gestureRecognizer);
+      if (!gestureRecognizerPromise) {
+        gestureRecognizerPromise = loadGestureRecognizer().then(function (created) {
+          gestureRecognizer = created;
+          return created;
+        }, function (err) {
+          gestureRecognizerPromise = null;
+          throw err;
+        });
+      }
+      return gestureRecognizerPromise;
+    }
+
+    function trackGesture() {
+      if (!gestureRecognizer) return;
+      let result;
+      try {
+        result = gestureRecognizer.recognizeForVideo(camVideo, detectStamp);
+      } catch (err) {
+        return;
+      }
+      const categories = result && result.gestures && result.gestures[0];
+      considerGesture(categories || []);
+    }
+
+    function trackVision(dt) {
+      if (!cameraRunning || camVideo.readyState < 2) return;
+      if (camVideo.currentTime === lastVideoTime) return;
+      lastVideoTime = camVideo.currentTime;
+      const now = Math.round(performance.now());
+      detectStamp = now > detectStamp ? now : detectStamp + 1;
+      visionTick += 1;
+      if (visionTick % 2 === 1 || !gestureRecognizer) trackFace(dt);
+      else trackGesture();
+    }
+
     function stopCamera() {
       cameraRunning = false;
       if (camStream) {
@@ -1047,6 +1466,8 @@
       camVideo.srcObject = null;
       liveSockets = null;
       userRig.visible = false;
+      if (faceOccluder) faceOccluder.visible = false;
+      resetGestureHold();
       pipEl.hidden = true;
       wardrobeKey = "";
       renderWardrobe();
@@ -1056,10 +1477,16 @@
       if (cameraRunning || cameraStarting) return;
       cameraStarting = true;
       cameraError = "";
+      gestureError = "";
       wardrobeKey = "";
       renderWardrobe();
       try {
+        const gestureReady = ensureGestureRecognizer().catch(function (err) {
+          gestureError = err && err.message ? err.message : "Gestures unavailable";
+          return null;
+        });
         await ensureLandmarker();
+        await gestureReady;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
           audio: false,
@@ -1093,11 +1520,7 @@
     }
 
     function trackFace(dt) {
-      if (!cameraRunning || !landmarker || camVideo.readyState < 2) return;
-      if (camVideo.currentTime === lastVideoTime) return;
-      lastVideoTime = camVideo.currentTime;
-      const now = Math.round(performance.now());
-      detectStamp = now > detectStamp ? now : detectStamp + 1;
+      if (!landmarker) return;
       let result;
       try {
         result = landmarker.detectForVideo(camVideo, detectStamp);
@@ -1106,28 +1529,36 @@
       }
       const landmarks = result && result.faceLandmarks && result.faceLandmarks[0];
       if (!landmarks || landmarks.length < 363) {
-        if (lastFaceAt && performance.now() - lastFaceAt > 400) userRig.visible = false;
+        if (lastFaceAt && performance.now() - lastFaceAt > 400) {
+          userRig.visible = false;
+          if (faceOccluder) faceOccluder.visible = false;
+        }
         return;
       }
-      const faceZ = faceDepthFrom(result);
-      landmarkToCamera(landmarks[168], faceZ, _nose);
-      landmarkToCamera(landmarks[10], faceZ, _crown);
-      landmarkToCamera(landmarks[127], faceZ, _leftEar);
-      landmarkToCamera(landmarks[356], faceZ, _rightEar);
-      const width = _leftEar.distanceTo(_rightEar);
-      if (width < 1e-4) return;
-      _eyeMid.set(0, 0, 0);
-      landmarkToCamera(landmarks[33], faceZ, _eyeTmp);
-      _eyeMid.add(_eyeTmp);
-      landmarkToCamera(landmarks[133], faceZ, _eyeTmp);
-      _eyeMid.add(_eyeTmp);
-      landmarkToCamera(landmarks[263], faceZ, _eyeTmp);
-      _eyeMid.add(_eyeTmp);
-      landmarkToCamera(landmarks[362], faceZ, _eyeTmp);
-      _eyeMid.add(_eyeTmp).multiplyScalar(0.25);
-      _earSpan.copy(_rightEar).sub(_leftEar);
-      _upSpan.copy(_crown).sub(_nose);
-      computeHeadBasis(result, _earSpan, _upSpan);
+      const posedWidth = poseFromMatrix(result, _nose, _targetQuat);
+      let width = posedWidth;
+      if (!(posedWidth > 0)) {
+        const faceZ = faceDepthFrom(result);
+        landmarkToCamera(landmarks[168], faceZ, _nose);
+        landmarkToCamera(landmarks[10], faceZ, _crown);
+        landmarkToCamera(landmarks[127], faceZ, _leftEar);
+        landmarkToCamera(landmarks[356], faceZ, _rightEar);
+        width = _leftEar.distanceTo(_rightEar);
+        if (width < 1e-4) return;
+        _eyeMid.set(0, 0, 0);
+        landmarkToCamera(landmarks[33], faceZ, _eyeTmp);
+        _eyeMid.add(_eyeTmp);
+        landmarkToCamera(landmarks[133], faceZ, _eyeTmp);
+        _eyeMid.add(_eyeTmp);
+        landmarkToCamera(landmarks[263], faceZ, _eyeTmp);
+        _eyeMid.add(_eyeTmp);
+        landmarkToCamera(landmarks[362], faceZ, _eyeTmp);
+        _eyeMid.add(_eyeTmp).multiplyScalar(0.25);
+        _earSpan.copy(_rightEar).sub(_leftEar);
+        _upSpan.copy(_crown).sub(_nose);
+        computeHeadBasis(result, _earSpan, _upSpan);
+      }
+      if (!(width > 1e-4)) return;
       const wasHidden = !userRig.visible;
       userRig.visible = true;
       lastFaceAt = performance.now();
@@ -1142,14 +1573,19 @@
         const next = userRig.scale.x + (width - userRig.scale.x) * gain;
         userRig.scale.setScalar(next);
       }
-      const eyeLocal = toLocalArray(_eyeMid, _nose, _targetQuat, width);
-      const crownLocal = toLocalArray(_crown, _nose, _targetQuat, width);
-      liveSockets = {
-        nose_bridge: [eyeLocal[0], round3(eyeLocal[1] - 0.1), -0.02],
-        crown: [crownLocal[0], round3(crownLocal[1] + 0.08), round3(crownLocal[2] - 0.24)],
-        left_ear: toLocalArray(_leftEar, _nose, _targetQuat, width),
-        right_ear: toLocalArray(_rightEar, _nose, _targetQuat, width),
-      };
+      if (posedWidth > 0) {
+        liveSockets = LIVE_SOCKETS;
+      } else {
+        const eyeLocal = toLocalArray(_eyeMid, _nose, _targetQuat, width);
+        const crownLocal = toLocalArray(_crown, _nose, _targetQuat, width);
+        liveSockets = {
+          nose_bridge: [eyeLocal[0], round3(eyeLocal[1] - 0.1), -0.02],
+          crown: [crownLocal[0], round3(crownLocal[1] + 0.08), round3(crownLocal[2] - 0.24)],
+          left_ear: toLocalArray(_leftEar, _nose, _targetQuat, width),
+          right_ear: toLocalArray(_rightEar, _nose, _targetQuat, width),
+        };
+      }
+      updateFaceOccluder(landmarks, _nose.z, width);
       syncUserProps();
     }
 
@@ -1212,6 +1648,7 @@
         camera: cameraRunning,
         starting: cameraStarting,
         error: cameraError,
+        gestureError: gestureError,
         you: propsFor("You"),
         heads: (state.heads || []).map(function (head) { return [head.name, head.props || []]; }),
         catalog: propNames(),
@@ -1225,6 +1662,7 @@
       cameraButton.textContent = cameraRunning ? "Cam On" : (cameraStarting ? "Cam…" : "Cam Off");
       cameraButton.setAttribute("aria-pressed", cameraRunning ? "true" : "false");
       if (cameraError) cameraButton.title = cameraError;
+      else if (gestureError) cameraButton.title = gestureError;
       cameraButton.addEventListener("click", function () {
         if (cameraRunning) stopCamera();
         else startCamera();
@@ -1265,7 +1703,7 @@
       slots.forEach(function (slot, index) {
         if (index < heads.length) animateSlot(slot, heads[index], dt, now);
       });
-      trackFace(dt);
+      trackVision(dt);
       controls.update();
       renderer.render(scene, camera);
       if (cameraRunning && !pipEl.hidden) arRenderer.render(arScene, arCamera);
