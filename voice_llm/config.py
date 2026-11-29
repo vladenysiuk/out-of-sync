@@ -17,6 +17,7 @@ DEFAULT_PROMPTS = {
 DEFAULT_CHORUS_NAMES = ["Ada", "Bea", "Cal"]
 DEFAULT_CHORUS_VOICES = ["Samantha", "Cori", "Moira"]
 DEFAULT_PROVIDER = "cheaper"
+DEFAULT_STAGE_PORT = 7860
 DEFAULT_STAGE_PROPS = [("Ada", "hat"), ("Bea", "glasses")]
 _FALLBACK_PROP_NAMES = frozenset(
     {"hat", "top_hat", "beanie", "wizard_hat", "beret", "glasses", "sunglasses"}
@@ -64,6 +65,7 @@ class ChatConfig:
     director_enabled: bool = True
     show_notes: bool = True
     stage_enabled: bool = True
+    stage_port: int = DEFAULT_STAGE_PORT
     stage_props: list[tuple[str, str]] = field(default_factory=lambda: list(DEFAULT_STAGE_PROPS))
     stage_models: list[str] | None = None
     stage_camera: bool = False
@@ -168,7 +170,9 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         show_notes,
     ) = _chorus_roster(raw.get("chorus"))
     provider, endpoints = _provider_settings(raw, director_model)
-    stage_enabled, stage_props, stage_models, stage_camera = _stage_settings(raw.get("stage"))
+    stage_enabled, stage_port, stage_props, stage_models, stage_camera = _stage_settings(
+        raw.get("stage")
+    )
     (
         listen_enabled,
         stt_model,
@@ -194,6 +198,7 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         director_enabled=director_enabled,
         show_notes=show_notes,
         stage_enabled=stage_enabled,
+        stage_port=stage_port,
         stage_props=stage_props,
         stage_models=stage_models,
         stage_camera=stage_camera,
@@ -309,20 +314,25 @@ def _chorus_roster(
     return list(names), list(voices), simultaneous, mode, director_enabled, director_model, show_notes
 
 
-def _stage_settings(section: object) -> tuple[bool, list[tuple[str, str]], list[str] | None, bool]:
-    """Whether the browser stage opens, the accessories each singer wears, optional VRM models, and the webcam mirror."""
+def _stage_settings(
+    section: object,
+) -> tuple[bool, int, list[tuple[str, str]], list[str] | None, bool]:
+    """Whether the browser stage opens, its port, initial props, optional VRM models, and webcam mirror."""
     if section is None:
-        return True, list(DEFAULT_STAGE_PROPS), None, False
+        return True, DEFAULT_STAGE_PORT, list(DEFAULT_STAGE_PROPS), None, False
     if not isinstance(section, dict):
         raise ValueError("stage must be a table")
     enabled = bool(section.get("enabled", True))
+    raw_port = section.get("port", DEFAULT_STAGE_PORT)
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (0 <= raw_port <= 65535):
+        raise ValueError("stage.port must be an integer between 0 and 65535")
     props = (
         list(DEFAULT_STAGE_PROPS)
         if "props" not in section
         else _stage_props(section.get("props"))
     )
     models = _stage_models(section.get("models")) if "models" in section else None
-    return enabled, props, models, bool(section.get("camera", False))
+    return enabled, int(raw_port), props, models, bool(section.get("camera", False))
 
 
 def _stage_models(raw: object) -> list[str]:

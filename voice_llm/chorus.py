@@ -18,6 +18,7 @@ from voice_llm.chunker import Segment
 from voice_llm.config import ChatConfig, apply_overrides, load_config
 from voice_llm.director import run_directed_channels
 from voice_llm.listen import (
+    MicController,
     MicListener,
     UserEvent,
     has_speech_words,
@@ -49,6 +50,7 @@ from voice_llm.sing import (
     warmup_voices,
     wav_seconds,
 )
+from voice_llm.transport import build_clip_meta
 
 if TYPE_CHECKING:
     from voice_llm.faces import FaceStage
@@ -186,6 +188,15 @@ async def next_clip(utterance: Utterance) -> tuple[bytes | None, CueItem | None]
     return clip, cue
 
 
+def _schedule_caption_words(stage: FaceStage | None, speaker: str, cue: object, delay: float, duration: float) -> None:
+    """Reveal ``cue.words`` at the same delay the mouth uses for this clip."""
+    words = getattr(cue, "words", ()) or ()
+    schedule = getattr(stage, "schedule_words", None)
+    if not words or not callable(schedule):
+        return
+    schedule(speaker, words, delay=delay, duration=duration)
+
+
 def present_cue(
     stage: FaceStage | None,
     mixer: VoiceMixer | None,
@@ -200,6 +211,7 @@ def present_cue(
 
     delay = 0.0 if mixer is None else mixer.queued_seconds(speaker) + mixer.output_latency()
     duration = wav_seconds(wav)
+    _schedule_caption_words(stage, speaker, cue, delay, duration)
     if isinstance(cue, FaceCue):
         stage.show(speaker, cue, delay=delay, duration=duration)
         return
@@ -397,6 +409,14 @@ def _silence_chorus(
     _stage_reset_heads(stage)
 
 
+def _reset_dialogue_sessions(agents: list[Agent], director: Session | None = None) -> None:
+    """Clear per-session conversation history while leaving stage props untouched."""
+    if director is not None:
+        director.history.turns.clear()
+    for agent in agents:
+        agent.session.history.turns.clear()
+
+
 async def _collect_utterance(user_events: asyncio.Queue[UserEvent]) -> UserEvent:
     """Wait for the user's finished utterance (or EOF) after barge-in."""
     while True:
@@ -533,6 +553,10 @@ async def run_chorus(
             raise
 
     with owned_mixer if owned_mixer is not None else nullcontext():
+        bind = getattr(stage, "bind_chunks", None) if stage is not None else None
+        if callable(bind):
+            bind(chunks)
+
         if user_events is None:
             await run_pass(list(agents))
             return
@@ -540,25 +564,100 @@ async def run_chorus(
         current_order = list(agents)
         names = [agent.name for agent in agents]
         chorus_task: asyncio.Task[None] | None = None
+        paused_for_user = not bool(chunks)
+
+        def _apply_control_event(ctrl: UserEvent) -> None:
+            nonlocal current_order, paused_for_user
+            _silence_chorus(agents, active_mixer, stage, director=director)
+            unmuted.set()
+            _stage_set_listening(stage, False)
+            addressed_ref[0] = None
+            if ctrl.kind in ("new_chat", "select_chat", "delete_chat"):
+                _reset_dialogue_sessions(agents, director)
+                install = getattr(stage, "install_active_chat", None) if stage is not None else None
+                if callable(install):
+                    install(chunks)
+                else:
+                    chunks.clear()
+                current_order = list(agents)
+                label = "new chat" if ctrl.kind == "new_chat" else ctrl.kind.replace("_", " ")
+                write(f"\n[{label}]\n")
+            paused_for_user = True
+
         while max_utterances is None or spoken[0] < max_utterances:
-            if chorus_task is None:
+            if chorus_task is None and not paused_for_user:
                 chorus_task = asyncio.create_task(run_pass(current_order))
             event_task = asyncio.create_task(user_events.get())
             keep_chorus = False
             try:
+                wait_set = {event_task} if chorus_task is None else {chorus_task, event_task}
                 done, _pending = await asyncio.wait(
-                    {chorus_task, event_task},
+                    wait_set,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if chorus_task in done and event_task not in done:
+                if chorus_task is not None and chorus_task in done and event_task not in done:
                     event_task.cancel()
                     await asyncio.gather(event_task, return_exceptions=True)
                     _stage_set_listening(stage, False)
                     chorus_task.result()
-                    return
+                    chorus_task = None
+                    if max_utterances is not None or stage is None:
+                        return
+                    paused_for_user = True
+                    continue
 
                 event = event_task.result()
+
+                if event.kind in ("hush", "new_chat", "select_chat", "delete_chat"):
+                    if chorus_task is not None:
+                        chorus_task.cancel()
+                        _silence_chorus(agents, active_mixer, stage, director=director)
+                        await asyncio.gather(chorus_task, return_exceptions=True)
+                        chorus_task = None
+                    _apply_control_event(event)
+                    continue
+
                 words = _transcript_words(event.text, names)
+
+                if chorus_task is None:
+                    if event.kind == "eof":
+                        _stage_set_listening(stage, False)
+                        return
+                    if event.kind == "barge_in":
+                        _stage_set_listening(stage, True)
+                        if event.source == "stdin":
+                            write("\nyou> ")
+                            if event.ready is not None:
+                                event.ready.set()
+                            event = await _collect_utterance(user_events)
+                            _stage_set_listening(stage, False)
+                            if event.kind == "eof":
+                                return
+                            if event.kind in ("hush", "new_chat", "select_chat", "delete_chat"):
+                                _apply_control_event(event)
+                                continue
+                            words = _transcript_words(event.text, names)
+                        else:
+                            continue
+                    if not words:
+                        _stage_set_listening(stage, False)
+                        continue
+                    _stage_set_listening(stage, False, user_text=words)
+                    if not event.echoed:
+                        write(f"\nyou> {words}\n")
+                    last_speaker = _last_agent_speaker(chunks, agents)
+                    chunks.append(("You", words))
+                    if callable(bind):
+                        bind(chunks)
+                    addressed = pick_addressed_speaker(words, names)
+                    addressed_ref[0] = addressed
+                    current_order = _rotate_agents(
+                        agents,
+                        addressed=addressed,
+                        after_speaker=last_speaker,
+                    )
+                    paused_for_user = False
+                    continue
 
                 if event.kind == "barge_in" and event.source != "stdin":
                     if words and unmuted.is_set():
@@ -594,6 +693,9 @@ async def run_chorus(
                     _stage_set_listening(stage, False)
                     if event.kind == "eof":
                         return
+                    if event.kind in ("hush", "new_chat", "select_chat", "delete_chat"):
+                        _apply_control_event(event)
+                        continue
                     words = _transcript_words(event.text, names)
 
                 if words:
@@ -601,6 +703,8 @@ async def run_chorus(
                     if not event.echoed:
                         write(f"\nyou> {words}\n")
                     chunks.append(("You", words))
+                    if callable(bind):
+                        bind(chunks)
                     addressed = pick_addressed_speaker(words, names)
                     addressed_ref[0] = addressed
                     current_order = _rotate_agents(
@@ -608,10 +712,12 @@ async def run_chorus(
                         addressed=addressed,
                         after_speaker=last_speaker,
                     )
+                    paused_for_user = False
                 else:
                     addressed_ref[0] = None
                     _stage_set_listening(stage, False)
                     current_order = _rotate_agents(agents, after_speaker=last_speaker)
+                    paused_for_user = False
             finally:
                 if not event_task.done():
                     event_task.cancel()
@@ -721,7 +827,9 @@ async def _synthesize(voice: str, utterance: Utterance, synthesize: Synthesize) 
             wav, spans = await asyncio.to_thread(_render_cue, synthesize, take, voice)
             if not spans:
                 spans = spelling_spans(take.text, wav_seconds(wav))
-            utterance.cues.put_nowait(MouthPlan(emotion, take.pitch, tuple(spans)))
+            dur = wav_seconds(wav)
+            words = build_clip_meta(take, dur, spans).word_starts
+            utterance.cues.put_nowait(MouthPlan(emotion, take.pitch, tuple(spans), words))
             await utterance.clips.put(wav)
     finally:
         utterance.cues.put_nowait(None)
@@ -887,7 +995,28 @@ def _open_mic_listener(
     config: ChatConfig,
     events: asyncio.Queue[UserEvent],
     mixer: VoiceMixer,
-) -> MicListener | None:
+    stage: FaceStage | None = None,
+) -> MicController | MicListener | None:
+    if stage is not None:
+        controller = MicController(
+            events,
+            asyncio.get_running_loop(),
+            names=config.chorus_names,
+            model=config.stt_model,
+            quantization=config.stt_quantization,
+            vad_threshold=config.vad_threshold,
+            silence_ms=config.silence_ms,
+            device=config.listen_device,
+            playback_active=mixer.is_playing,
+            mixer=mixer,
+            voice_processing=config.voice_processing,
+        )
+        stage.bind_mic(controller)
+        if config.listen_enabled:
+            snap = controller.set_mode("auto")
+            if snap.get("error"):
+                _print(f"mic unavailable ({snap['error']}); continuing with browser & keyboard input.\n")
+        return controller
     if not config.listen_enabled:
         return None
     listener = MicListener(
@@ -997,40 +1126,37 @@ async def run_from_config(
     stage = _open_stage(config)
     try:
         with VoiceMixer([agent.name for agent in agents]) as mixer:
+            if stage is not None and hasattr(stage, "bind_mixer"):
+                stage.bind_mixer(mixer)
             if mixer.device_name:
                 _print(f"output {mixer.device_name} ({mixer.sample_rate} Hz)\n")
             user_events: asyncio.Queue[UserEvent] = asyncio.Queue()
             _bind_stage_gestures(stage, user_events)
-            mic = _open_mic_listener(config, user_events, mixer)
+            mic = _open_mic_listener(config, user_events, mixer, stage)
             stdin_reader = _make_stdin_reader()
             stdin_task: asyncio.Task | None = None
             try:
+                stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
                 if topic is not None:
                     if not topic.strip():
                         return
-                    initial_chunk = ("Topic", topic.strip())
-                    stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
-                elif mic is not None:
-                    stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
+                    initial_chunks = [("Topic", topic.strip())]
+                elif stage is not None:
+                    initial_chunks = []
+                else:
                     started = await _await_voice_or_text_opening(
                         user_events, stage, config.chorus_names
                     )
                     if started is None:
                         return
-                    initial_chunk = started
-                else:
-                    opening = await _read_topic(stdin_reader)
-                    if opening is None or not opening.strip():
-                        return
-                    initial_chunk = ("Topic", opening.strip())
-                    stdin_task = asyncio.create_task(_stdin_user_events(user_events, stdin_reader))
+                    initial_chunks = [started]
                 mixer.sync_output_device()
 
-                gesture_hint = " Camera gestures count as lines." if stage is not None else ""
+                gesture_hint = " Camera gestures and browser chat are live." if stage is not None else ""
                 hint = (
-                    f"Speak or press Enter to interject, or Ctrl-C to stop.{gesture_hint}\n"
+                    f"Speak, use browser chat, or press Enter to interject, or Ctrl-C to stop.{gesture_hint}\n"
                     if mic is not None
-                    else f"Press Enter to interject, or Ctrl-C to stop.{gesture_hint}\n"
+                    else f"Use browser chat or press Enter to interject, or Ctrl-C to stop.{gesture_hint}\n"
                 )
                 mode_line = (
                     f"They perform on live channels. {hint}"
@@ -1038,9 +1164,11 @@ async def run_from_config(
                     else f"They perform in turn. {hint}"
                 )
                 _print(mode_line)
+                if not initial_chunks:
+                    _print("speak or type topic> ")
                 await run_chorus(
                     agents,
-                    [initial_chunk],
+                    initial_chunks,
                     director=director,
                     recycle=config.recycle,
                     mixer=mixer,
@@ -1063,7 +1191,7 @@ async def run_from_config(
 
 
 def _bind_stage_gestures(stage: FaceStage | None, events: asyncio.Queue[UserEvent]) -> None:
-    """Deliver a confirmed camera pose into the same queue as a spoken line."""
+    """Deliver confirmed camera poses and browser chat commands into ``events``."""
     if stage is None:
         return
     loop = asyncio.get_running_loop()
@@ -1074,7 +1202,15 @@ def _bind_stage_gestures(stage: FaceStage | None, events: asyncio.Queue[UserEven
             UserEvent("utterance", text=token, source="gesture"),
         )
 
+    def on_chat(kind: str, text: str) -> None:
+        loop.call_soon_threadsafe(
+            events.put_nowait,
+            UserEvent(kind, text=text, source="web"),  # type: ignore[arg-type]
+        )
+
     stage.on_gesture = on_gesture
+    if hasattr(stage, "on_chat"):
+        stage.on_chat = on_chat
 
 
 def _open_stage(config: ChatConfig) -> FaceStage | None:
@@ -1082,14 +1218,20 @@ def _open_stage(config: ChatConfig) -> FaceStage | None:
         return None
     from voice_llm.faces import FaceStage, group_props
 
+    root = _root()
     stage = FaceStage(
         config.chorus_names,
         group_props(config.stage_props),
         models=config.stage_models,
-        root=_root(),
+        root=root,
+        chat_dir=root / "chats",
+        recordings_dir=root / "recordings",
         camera=config.stage_camera,
         show_notes=config.show_notes,
+        port=config.stage_port,
+        persist_custom_vrm=True,
     )
+    stage.chats.new_chat()
     url = stage.start()
     _print(f"stage {url}\n")
     return stage
@@ -1182,6 +1324,11 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         help="Run without faces / browser stage.",
     )
     parser.add_argument(
+        "--port",
+        type=int,
+        help="Browser stage HTTP port on 127.0.0.1 (0 for random).",
+    )
+    parser.add_argument(
         "--camera",
         action="store_true",
         help="Open the webcam mirror on the stage.",
@@ -1232,6 +1379,10 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         config.show_notes = bool(args.show_notes)
     if args.no_stage:
         config.stage_enabled = False
+    if args.port is not None:
+        if not (0 <= args.port <= 65535):
+            parser.error("--port must be between 0 and 65535")
+        config.stage_port = args.port
     if args.camera:
         config.stage_camera = True
     if args.no_camera:

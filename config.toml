@@ -37,11 +37,13 @@ show_notes = true
 
 [stage]
 enabled = true
+port = 7860
 # Open the webcam mirror so hats and glasses can sit on your face.
 # camera = true
-# Optional VRM roster. A catalog name (vita, shibu, shino), a local .vrm path,
-# or a URL. Omitted names cycle through the CC0 defaults.
-# models = ["vita", "shibu", "shino"]
+# Optional VRM roster. A catalog name, a local .vrm path, or a URL.
+# Catalog: vita, shibu, shino, victoria, vivi, fumiriya, darkness, sample_a, sample_b, sample_c.
+# Omitted names cycle through vita, shibu, shino.
+models = ["sample_a", "sample_b", "sample_c"]
 
 [[stage.props]]
 name = "Ada"

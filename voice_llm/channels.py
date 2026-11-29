@@ -189,6 +189,10 @@ def _schedule_stage_cue(
         else mixer.enqueue_delay_seconds(speaker, start_sample=start_sample) + mixer.output_latency()
     )
     duration = wav_seconds(wav)
+    words = cue.words
+    schedule_words = getattr(stage, "schedule_words", None)
+    if words and callable(schedule_words):
+        schedule_words(speaker, words, delay=delay, duration=duration)
     if cue.spans:
         events = [
             (
@@ -642,7 +646,12 @@ class _ChannelCoordinator:
                     wav, spans = await asyncio.to_thread(
                         _render_take_aligned, self.synthesize, take, victim.agent.voice
                     )
-                    cue = MouthPlan(t_seg.emotion, None, tuple(spans))
+                    cue = MouthPlan(
+                        t_seg.emotion,
+                        None,
+                        tuple(spans),
+                        build_clip_meta(take, wav_seconds(wav), spans).word_starts,
+                    )
                     _schedule_stage_cue(self.stage, self.mixer, victim.agent.name, cue, wav)
                     ev = self.mixer.enqueue_wav(victim.agent.name, wav)
                     await asyncio.to_thread(ev.wait, 2.0)
@@ -708,7 +717,7 @@ class _ChannelCoordinator:
                         note_token=item.note_token,
                         bar=item.bar,
                     )
-                    cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans))
+                    cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans), meta.word_starts)
                     await clip_q.put(
                         _RenderedClipItem(
                             wav=wav,

@@ -108,6 +108,24 @@ def test_timeline_reports_the_viseme_active_now() -> None:
     assert "now" in stage.snapshot()
 
 
+def test_caption_words_track_playback_and_clear_on_reset() -> None:
+    stage = FaceStage(["Ada", "Bea"])
+    stage.schedule_words("Ada", [("hello", 0.0), ("there", 0.35)], delay=0.0, duration=0.7)
+    stage.schedule_words("Bea", [("later", 0.0)], delay=1.2, duration=0.4)
+    shown = stage.snapshot()["captions"]
+    ada = [word for word in shown if word["speaker"] == "Ada"]
+    bea = [word for word in shown if word["speaker"] == "Bea"]
+    assert [word["text"] for word in ada] == ["hello", "there"]
+    assert ada[0]["t"] == pytest.approx(0.0, abs=0.05)
+    assert ada[1]["t"] == pytest.approx(0.35, abs=0.05)
+    assert bea[0]["t"] == pytest.approx(1.2, abs=0.05)
+    stage.reset_head("Ada")
+    left = stage.snapshot()["captions"]
+    assert [word["speaker"] for word in left] == ["Bea"]
+    stage.reset_heads()
+    assert stage.snapshot()["captions"] == []
+
+
 def test_state_lists_sockets_and_props() -> None:
     stage = FaceStage(["Ada", "Bea", "Cal"], {"Ada": ["hat"], "Bea": ["glasses"]})
     status, content_type, body = stage.handle("/state")
@@ -616,6 +634,7 @@ async def test_cue_delay_matches_audio_already_queued() -> None:
                 VisemeSpan("oh", 0.0, 0.25),
                 VisemeSpan("mm", 0.25, 0.25),
             ),
+            (("hello", 0.0), ("there", 0.25)),
         )
     )
     utterance.cues.put_nowait(None)
@@ -635,7 +654,11 @@ async def test_cue_delay_matches_audio_already_queued() -> None:
     assert second[1] == pytest.approx(0.25)
     assert second[2] == "mm"
     assert mixer.queued_seconds("Ada") == pytest.approx(1.0)
-    assert stage.snapshot()["heads"][0]["viseme"] == "rest"
+    snap = stage.snapshot()
+    assert snap["heads"][0]["viseme"] == "rest"
+    assert [word["text"] for word in snap["captions"]] == ["hello", "there"]
+    assert snap["captions"][0]["t"] == pytest.approx(0.5 + latency, abs=0.08)
+    assert snap["captions"][1]["t"] == pytest.approx(0.5 + latency + 0.25, abs=0.08)
 
     while not task.done():
         mixer.mix_block(16384)
@@ -1065,5 +1088,116 @@ def test_stage_ar_glasses_track_human_face_in_meters_and_3d() -> None:
     assert pose["rolled"]["quat"][2] == pytest.approx(math.sin(math.radians(15)), abs=1e-5)
     assert pose["yawed"]["quat"][1] == pytest.approx(math.sin(math.radians(17)), abs=1e-5)
     assert pose["pitched"]["quat"][0] == pytest.approx(math.sin(math.radians(10)), abs=1e-5)
+
+
+def test_fixed_port_reuse_and_tab_poll_skips_opening_new_browser_tab(monkeypatch) -> None:
+    import socket
+    import threading
+    import urllib.request
+    import webbrowser
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        chosen_port = probe.getsockname()[1]
+
+    opened_urls: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened_urls.append(url) or True)
+
+    stage1 = FaceStage(["Ada", "Bea"], port=chosen_port)
+    try:
+        # Simulate an already-open browser tab polling /state within reuse_wait_sec.
+        def poll_soon() -> None:
+            time.sleep(0.05)
+            urllib.request.urlopen(f"http://127.0.0.1:{chosen_port}/state", timeout=1.0).read()
+
+        t = threading.Thread(target=poll_soon, daemon=True)
+        t.start()
+        url1 = stage1.start(open_browser=True, reuse_wait_sec=0.35)
+        t.join(timeout=1.0)
+        assert url1 == f"http://127.0.0.1:{chosen_port}/"
+        assert opened_urls == []
+        boot1 = stage1.snapshot()["boot_id"]
+    finally:
+        stage1.close()
+
+    # Restart on the same fixed port with no open tab polling -> opens browser once with new boot_id.
+    stage2 = FaceStage(["Ada", "Bea"], port=chosen_port)
+    try:
+        url2 = stage2.start(open_browser=True, reuse_wait_sec=0.05)
+        assert url2 == f"http://127.0.0.1:{chosen_port}/"
+        assert opened_urls == [url2]
+        boot2 = stage2.snapshot()["boot_id"]
+        assert boot2 and boot2 != boot1
+    finally:
+        stage2.close()
+
+
+def test_custom_vrm_upload_persists_across_restarts_and_resets(tmp_path) -> None:
+    vrm_dir = tmp_path / "vrm_cache"
+    default_glb = b"glTF" + (b"\x02\x00\x00\x00" + b"\x10\x00\x00\x00" + b"DEFAULT")
+    custom_glb = b"glTF" + (b"\x02\x00\x00\x00" + b"\x14\x00\x00\x00" + b"CUSTOM_AVATAR")
+    base_file = tmp_path / "base.vrm"
+    base_file.write_bytes(default_glb)
+
+    stage = FaceStage(["Ada", "Bea"], vrm_dir=vrm_dir)
+    # Reject invalid non-GLB bytes.
+    bad_status, _, _ = stage.handle_post("/models/0", b"not-a-glb")
+    assert bad_status == 400
+
+    status, _, raw = stage.handle_post("/models/0", custom_glb)
+    assert status == 200
+    snap = json.loads(raw)
+    assert snap["heads"][0]["custom_model"] is True
+    assert snap["heads"][0]["model"].startswith("/models/0.vrm?v=")
+    assert (vrm_dir / "custom_0.vrm").read_bytes() == custom_glb
+
+    get_status, ctype, served = stage.handle("/models/0.vrm")
+    assert get_status == 200
+    assert ctype == "model/gltf-binary"
+    assert served == custom_glb
+
+    # A brand new FaceStage pointed at the same vrm_dir restores custom_0.vrm automatically.
+    restarted = FaceStage(["Ada", "Bea"], vrm_dir=vrm_dir)
+    assert restarted.snapshot()["heads"][0]["custom_model"] is True
+    assert restarted.handle("/models/0.vrm")[2] == custom_glb
+
+    # Reset restores default catalog model and removes custom_0.vrm.
+    rst_status, _, rst_raw = restarted.handle_post("/models/0/reset", b"{}")
+    assert rst_status == 200
+    assert json.loads(rst_raw)["heads"][0]["custom_model"] is False
+    assert not (vrm_dir / "custom_0.vrm").exists()
+
+
+def test_stage_web_chat_hush_and_mic_routes(tmp_path) -> None:
+    events: list[tuple[str, str]] = []
+    stage = FaceStage(["Ada", "Bea"], chat_dir=tmp_path / "chats")
+    stage.chats.new_chat()
+    stage.on_chat = lambda kind, text: events.append((kind, text))
+
+    status, _, raw = stage.handle_post("/chat", json.dumps({"text": "  Hello   Chorus! "}).encode())
+    assert status == 200
+    assert events[-1] == ("utterance", "Hello Chorus!")
+    assert json.loads(raw)["user_text"] == "Hello Chorus!"
+
+    status, _, _ = stage.handle_post("/chat/hush", b"{}")
+    assert status == 200
+    assert events[-1] == ("hush", "")
+
+    status, _, raw = stage.handle_post("/mic", b'{"mode": "auto"}')
+    assert status == 200
+    assert json.loads(raw)["mic"]["mode"] == "auto"
+
+    status, _, raw = stage.handle_post("/mic/ptt", b'{"active": true}')
+    assert status == 200
+    snap = json.loads(raw)
+    assert snap["mic"]["ptt_active"] is True
+    assert snap["listening"] is True
+
+    status, _, raw = stage.handle_post("/mic/ptt", b'{"active": false}')
+    assert status == 200
+    snap = json.loads(raw)
+    assert snap["mic"]["ptt_active"] is False
+    assert snap["listening"] is False
+
 
 

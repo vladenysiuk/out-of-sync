@@ -5,48 +5,407 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chorus</title>
   <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
     html, body {
       margin: 0;
       height: 100%;
-      background: #14161c;
+      background: #0f1117;
       color: #e8e6e3;
-      font: 16px/1.4 system-ui, sans-serif;
+      font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
       overflow: hidden;
     }
-    body {
+    #studio {
+      display: flex;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    #stage-pane {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 100%;
       display: flex;
       flex-direction: column;
+      padding: 12px 16px 14px;
+      gap: 10px;
+      background: radial-gradient(circle at 50% 25%, #1a1e29 0%, #0f1117 75%);
+    }
+    #stage-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 34px;
+      flex: 0 0 auto;
+    }
+    .brand-cluster {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1 1 auto;
     }
     h1 {
-      font-size: 1.25rem;
-      font-weight: 500;
-      margin: 16px 20px 0;
+      font-size: 1.05rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin: 0;
+      color: #f3f2ef;
+      flex: 0 0 auto;
+    }
+    #conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: rgba(34, 39, 51, 0.85);
+      border: 1px solid #2e3342;
+      color: #b7c0d4;
+      flex: 0 0 auto;
+    }
+    #conn-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #7fd1ae;
+      box-shadow: 0 0 6px rgba(127, 209, 174, 0.65);
+    }
+    #conn-pill.offline #conn-dot {
+      background: #e39b4f;
+      box-shadow: 0 0 6px rgba(227, 155, 79, 0.65);
     }
     #status {
-      margin: 4px 20px 8px;
+      margin: 0;
       min-height: 1.4em;
-      color: #b7b3ab;
-    }
-    #notes {
-      margin: 0 20px 8px;
+      color: #a9b0c0;
       font-size: 13px;
-      color: #9aa3b5;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
-    #notes[hidden] {
+    .toolbar-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: #181b24;
+      border: 1px solid #2a2f3d;
+      flex: 0 0 auto;
+    }
+    .seg-btn {
+      font: 12px/1.2 inherit;
+      font-weight: 500;
+      color: #aeb5c4;
+      background: transparent;
+      border: none;
+      border-radius: 7px;
+      padding: 5px 10px;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .seg-btn:hover {
+      color: #eef1f7;
+    }
+    .seg-btn[aria-pressed="true"] {
+      background: #2b3344;
+      color: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+    .rec-opt-btn {
+      font: 11.5px/1.2 inherit;
+      font-weight: 600;
+      color: #9da6b8;
+      background: transparent;
+      border: none;
+      border-radius: 7px;
+      padding: 5px 8px;
+      cursor: pointer;
+    }
+    .rec-opt-btn:hover {
+      color: #e9edf5;
+    }
+    .rec-opt-btn[aria-pressed="true"] {
+      background: #243731;
+      color: #9ce6c5;
+    }
+    #btn-record {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font: 12.5px/1.2 inherit;
+      font-weight: 600;
+      color: #fff2f4;
+      background: #8f2436;
+      border: 1px solid #bf3950;
+      border-radius: 999px;
+      padding: 6px 13px;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: 0 2px 10px rgba(191, 57, 80, 0.28);
+    }
+    #btn-record:hover:not(:disabled) {
+      background: #a82b40;
+    }
+    #btn-record.recording {
+      background: #d12c47;
+      border-color: #ff758c;
+      animation: recPulse 1.3s ease-in-out infinite;
+    }
+    #btn-record.countdown {
+      background: #5a3c1e;
+      border-color: #d69649;
+      color: #ffecd2;
+    }
+    #btn-record:disabled {
+      opacity: 0.65;
+      cursor: wait;
+    }
+    @keyframes recPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(235, 72, 99, 0.45); }
+      50% { box-shadow: 0 0 0 6px rgba(235, 72, 99, 0.0); }
+    }
+    #rec-badge {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      z-index: 6;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      background: rgba(180, 28, 52, 0.88);
+      border: 1px solid rgba(255, 148, 165, 0.55);
+      color: #ffffff;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+    }
+    #rec-badge[hidden] {
       display: none;
     }
-    .note-line strong {
-      color: #c5cde0;
-      font-weight: 500;
+    #rec-badge-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ffccd5;
+    }
+    #countdown-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 8;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: rgba(10, 12, 18, 0.48);
+      backdrop-filter: blur(3px);
+      pointer-events: none;
+    }
+    #countdown-overlay[hidden] {
+      display: none;
+    }
+    #countdown-num {
+      font-size: 84px;
+      font-weight: 800;
+      line-height: 1;
+      color: #ffffff;
+      text-shadow: 0 8px 28px rgba(0, 0, 0, 0.75);
+    }
+    #countdown-sub {
+      margin-top: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #d6deee;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    #stage-caption {
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      bottom: 54px;
+      z-index: 4;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      text-align: center;
+      pointer-events: none;
+    }
+    #stage-caption[hidden] {
+      display: none;
+    }
+    #stage-slot[data-cam-layout="duet"] #stage-caption {
+      bottom: calc(36% + 48px);
+    }
+    #caption-speaker {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(17, 20, 29, 0.78);
+      color: #8ee3be;
+      border: 1px solid rgba(142, 227, 190, 0.35);
+    }
+    #caption-text {
+      font-size: 16.5px;
+      font-weight: 800;
+      line-height: 1.28;
+      color: #ffffff;
+      max-width: 94%;
+      padding: 5px 11px;
+      border-radius: 10px;
+      background: rgba(12, 14, 20, 0.56);
+      text-shadow:
+        0 2px 6px rgba(0, 0, 0, 0.95),
+        -1px -1px 0 rgba(0, 0, 0, 0.9),
+         1px -1px 0 rgba(0, 0, 0, 0.9),
+        -1px  1px 0 rgba(0, 0, 0, 0.9),
+         1px  1px 0 rgba(0, 0, 0, 0.9);
+    }
+    #caption-text .cap-word {
+      color: rgba(255, 255, 255, 0.55);
+    }
+    #caption-text .cap-word.said {
+      color: #ffffff;
+    }
+    #caption-text .cap-word.on {
+      color: #ffe56a;
+    }
+    #preview-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(8, 10, 15, 0.78);
+      backdrop-filter: blur(8px);
+    }
+    #preview-modal[hidden] {
+      display: none;
+    }
+    .preview-card {
+      width: min(520px, 94vw);
+      max-height: 92vh;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 16px;
+      border-radius: 16px;
+      background: #171a24;
+      border: 1px solid #2e3548;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+    }
+    .preview-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .preview-title-wrap strong {
+      display: block;
+      font-size: 15px;
+      color: #f3f5fa;
+    }
+    .preview-title-wrap span {
+      font-size: 12px;
+      color: #95a0b8;
+    }
+    #preview-close-x {
+      font: 18px/1 inherit;
+      color: #9ea8be;
+      background: transparent;
+      border: none;
+      padding: 4px 8px;
+      cursor: pointer;
+      border-radius: 6px;
+    }
+    #preview-close-x:hover {
+      background: #252b3b;
+      color: #ffffff;
+    }
+    .preview-body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0b0d12;
+      border-radius: 12px;
+      overflow: hidden;
+      min-height: 220px;
+      max-height: 66vh;
+    }
+    #preview-video {
+      display: block;
+      max-width: 100%;
+      max-height: 66vh;
+      background: #000000;
+    }
+    .preview-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .preview-actions-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    #btn-download-mp4 {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
+      font: 13px/1.2 inherit;
+      font-weight: 600;
+      color: #0d1a14;
+      background: #7fd1ae;
+      border: 1px solid #7fd1ae;
+      border-radius: 9px;
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+    #btn-download-mp4:hover {
+      background: #93dfc0;
+    }
+    #stage-viewport {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
     }
     #stage-slot {
       position: relative;
-      flex: 1 1 auto;
-      min-height: 0;
-      margin: 0 16px 16px;
+      width: 420px;
+      height: 746px;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #14161c;
+      border: 1px solid #2b3040;
+      box-shadow: 0 20px 56px rgba(0, 0, 0, 0.6);
+      flex: 0 0 auto;
     }
     #nyan {
       position: absolute;
@@ -61,88 +420,129 @@
       width: 100%;
       height: 100%;
     }
+    #notes {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      z-index: 4;
+      font-size: 12px;
+      color: #d6deee;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      pointer-events: none;
+    }
+    #notes[hidden] {
+      display: none;
+    }
+    .note-line {
+      background: rgba(16, 19, 26, 0.76);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 4px 8px;
+      width: fit-content;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .note-line strong {
+      color: #8fd9ba;
+      font-weight: 600;
+    }
     #plates {
       position: absolute;
       inset: 0;
       pointer-events: none;
+      z-index: 2;
     }
     .plate {
       position: absolute;
       transform: translate(-50%, 0);
       text-align: center;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+      pointer-events: auto;
+      cursor: pointer;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(16, 18, 25, 0.45);
+      backdrop-filter: blur(4px);
     }
     .plate strong {
       display: block;
-      font-weight: 500;
-      font-size: 18px;
+      font-weight: 600;
+      font-size: 14px;
+      line-height: 1.2;
     }
     .plate span {
       display: block;
-      color: #b7b3ab;
-      font-size: 14px;
+      color: #c2c6d1;
+      font-size: 11px;
+      line-height: 1.2;
     }
-    .plate {
-      pointer-events: auto;
-      cursor: pointer;
+    .plate.selected {
+      background: rgba(36, 62, 48, 0.72);
+      box-shadow: 0 0 0 1px rgba(127, 209, 174, 0.6);
     }
     .plate.selected strong {
       color: #7fd1ae;
     }
-    #wardrobe {
-      position: static;
-      z-index: 2;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin: 0 20px 8px;
-      max-width: none;
-    }
-    #wardrobe button {
-      font: 13px/1.2 system-ui, sans-serif;
-      color: #e8e6e3;
-      background: #22252e;
-      border: 1px solid #3a3e4a;
-      border-radius: 999px;
-      padding: 5px 10px;
-      cursor: pointer;
-    }
-    #wardrobe button[aria-pressed="true"] {
-      background: #3d5c45;
-      border-color: #7fd1ae;
-      color: #e8fff4;
-    }
-    #wardrobe button:disabled {
-      opacity: 0.4;
-      cursor: default;
-    }
     #pip {
       position: absolute;
-      right: 20px;
-      bottom: 20px;
-      z-index: 2;
-      width: 220px;
-      border-radius: 12px;
+      right: 14px;
+      bottom: 14px;
+      z-index: 5;
+      width: 176px;
+      border-radius: 14px;
       overflow: hidden;
       background: #0e1014;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
       cursor: pointer;
     }
     #pip.selected {
-      box-shadow: 0 0 0 2px #7fd1ae, 0 8px 24px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 0 0 2px #7fd1ae, 0 10px 28px rgba(0, 0, 0, 0.55);
     }
     #pip .viewport {
       position: relative;
       width: 100%;
       height: 100%;
+      overflow: hidden;
       transform: scaleX(-1);
     }
     #pip video, #pip canvas {
       position: absolute;
-      inset: 0;
+      left: 50%;
+      top: 50%;
       width: 100%;
       height: 100%;
+      transform: translate(-50%, -50%);
       display: block;
+    }
+    #stage-slot[data-cam-layout="duet"] #stage,
+    #stage-slot[data-cam-layout="duet"] #nyan,
+    #stage-slot[data-cam-layout="duet"] #plates {
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: auto;
+      height: 64%;
+    }
+    #stage-slot[data-cam-layout="duet"] #pip {
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: 100%;
+      height: 36% !important;
+      border-radius: 0;
+      border: none;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: none;
+    }
+    #stage-slot[data-cam-layout="duet"] #pip.selected {
+      box-shadow: inset 0 0 0 2px #7fd1ae;
     }
     #cam {
       opacity: 0;
@@ -152,10 +552,11 @@
       position: absolute;
       left: 0;
       right: 0;
-      bottom: 8px;
+      bottom: 6px;
       text-align: center;
-      font-size: 14px;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+      font-size: 12px;
+      font-weight: 500;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
       pointer-events: none;
     }
     #gesture-badge {
@@ -165,14 +566,427 @@
       z-index: 3;
       padding: 3px 8px;
       border-radius: 999px;
-      background: rgba(20, 22, 28, 0.82);
+      background: rgba(20, 22, 28, 0.85);
       color: #e8fff4;
-      font-size: 12px;
+      font-size: 11px;
       letter-spacing: 0.01em;
       pointer-events: none;
     }
     #gesture-badge[hidden] {
       display: none;
+    }
+    #sidebar {
+      width: 400px;
+      flex: 0 0 400px;
+      height: 100%;
+      background: #161922;
+      border-left: 1px solid #262b38;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    #sidebar-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid #242936;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+    #sidebar-tabs {
+      display: flex;
+      flex: 1 1 auto;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: #10131a;
+      border: 1px solid #242936;
+    }
+    .tab-btn {
+      flex: 1 1 0;
+      font: 13px/1.25 inherit;
+      font-weight: 600;
+      color: #9da6b8;
+      background: transparent;
+      border: none;
+      border-radius: 7px;
+      padding: 7px 10px;
+      cursor: pointer;
+    }
+    .tab-btn[aria-selected="true"] {
+      background: #252b3b;
+      color: #f4f6fb;
+    }
+    .sidebar-panel {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 14px;
+      gap: 12px;
+    }
+    .sidebar-panel[hidden] {
+      display: none;
+    }
+    #panel-chat {
+      padding: 0;
+      gap: 0;
+      overflow: hidden;
+    }
+    #chat-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 12px;
+      border-bottom: 1px solid #232836;
+      background: #141720;
+      flex: 0 0 auto;
+    }
+    #chat-select {
+      flex: 1 1 auto;
+      min-width: 0;
+      font: 12.5px/1.3 inherit;
+      color: #e8e6e3;
+      background: #1d212e;
+      border: 1px solid #303647;
+      border-radius: 8px;
+      padding: 6px 8px;
+      outline: none;
+    }
+    #chat-select:focus {
+      border-color: #7fd1ae;
+    }
+    .mini-btn {
+      font: 12px/1.2 inherit;
+      font-weight: 600;
+      color: #dce2f0;
+      background: #232838;
+      border: 1px solid #343b4f;
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+    .mini-btn:hover:not(:disabled) {
+      background: #2d3347;
+    }
+    .mini-btn.danger {
+      color: #f4b4b4;
+      border-color: #4b2f35;
+      background: #281c21;
+    }
+    .mini-btn.danger:hover:not(:disabled) {
+      background: #38232a;
+    }
+    #chat-log {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    #chat-empty {
+      margin: auto 0;
+      text-align: center;
+      color: #8b94a8;
+      padding: 20px 14px;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    #chat-empty strong {
+      display: block;
+      color: #d6dce8;
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 88%;
+      gap: 3px;
+    }
+    .msg-row.user {
+      align-self: flex-end;
+      align-items: flex-end;
+    }
+    .msg-row.singer {
+      align-self: flex-start;
+      align-items: flex-start;
+    }
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: #96a0b5;
+      padding: 0 2px;
+    }
+    .msg-speaker {
+      font-weight: 600;
+    }
+    .msg-speaker.spk-0 { color: #7cc4ff; }
+    .msg-speaker.spk-1 { color: #f29cb8; }
+    .msg-speaker.spk-2 { color: #7fd1ae; }
+    .msg-tag {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #232838;
+      color: #c7d0e2;
+      border: 1px solid #32394e;
+    }
+    .msg-bubble {
+      padding: 8px 12px;
+      border-radius: 13px;
+      font-size: 13.5px;
+      line-height: 1.42;
+      word-break: break-word;
+      background: #202431;
+      border: 1px solid #2d3345;
+      color: #eceef4;
+    }
+    .msg-row.user .msg-bubble {
+      background: #254638;
+      border-color: #3a6b56;
+      color: #f1fff8;
+      border-bottom-right-radius: 4px;
+    }
+    .msg-row.singer .msg-bubble {
+      border-bottom-left-radius: 4px;
+    }
+    .msg-row.gesture .msg-bubble {
+      font-style: italic;
+      background: #1e2836;
+      border-color: #354761;
+    }
+    .msg-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .msg-action-chip {
+      font-size: 11px;
+      color: #9ecbb6;
+      background: rgba(47, 83, 64, 0.35);
+      border: 1px solid rgba(127, 209, 174, 0.28);
+      border-radius: 999px;
+      padding: 1px 7px;
+    }
+    #chat-composer {
+      flex: 0 0 auto;
+      padding: 10px 12px 12px;
+      border-top: 1px solid #242936;
+      background: #13161f;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #chat-form {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #chat-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      font: 13.5px/1.3 inherit;
+      color: #f2f4f8;
+      background: #1d212e;
+      border: 1px solid #31384a;
+      border-radius: 10px;
+      padding: 8px 11px;
+      outline: none;
+    }
+    #chat-input:focus {
+      border-color: #7fd1ae;
+    }
+    #btn-send {
+      font: 13px/1.2 inherit;
+      font-weight: 600;
+      color: #0e1a14;
+      background: #7fd1ae;
+      border: 1px solid #7fd1ae;
+      border-radius: 10px;
+      padding: 8px 13px;
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
+    #btn-send:hover {
+      background: #92dec0;
+    }
+    #btn-hush {
+      font: 12.5px/1.2 inherit;
+      font-weight: 600;
+      color: #e7c397;
+      background: #29221b;
+      border: 1px solid #4a3b2a;
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
+    #btn-hush:hover {
+      background: #362c22;
+    }
+    #mic-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #btn-auto-mic {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font: 12px/1.2 inherit;
+      font-weight: 600;
+      color: #c6cfdf;
+      background: #1d212e;
+      border: 1px solid #30374b;
+      border-radius: 9px;
+      padding: 7px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+    #btn-auto-mic:hover {
+      background: #262c3d;
+    }
+    #btn-auto-mic[aria-pressed="true"] {
+      background: #1e3b2f;
+      border-color: #7fd1ae;
+      color: #ebfff5;
+    }
+    .mic-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #5b6478;
+      flex: 0 0 auto;
+    }
+    #btn-auto-mic[aria-pressed="true"] .mic-dot {
+      background: #6ee09f;
+      box-shadow: 0 0 6px rgba(110, 224, 159, 0.7);
+    }
+    #btn-auto-mic.warming .mic-dot {
+      background: #f0b85a;
+    }
+    #btn-ptt {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font: 12.5px/1.2 inherit;
+      font-weight: 600;
+      color: #dde3f0;
+      background: #222737;
+      border: 1px solid #374059;
+      border-radius: 9px;
+      padding: 7px 10px;
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    #btn-ptt:hover {
+      background: #2b3145;
+    }
+    #btn-ptt.holding {
+      background: #4f2028;
+      border-color: #f0768b;
+      color: #fff2f5;
+      box-shadow: 0 0 0 1px rgba(240, 118, 139, 0.35);
+    }
+    .ptt-hint {
+      font-weight: 400;
+      font-size: 11px;
+      color: #8f99ae;
+    }
+    #btn-ptt.holding .ptt-hint {
+      color: #ffd6de;
+    }
+    #mic-hint {
+      font-size: 11.5px;
+      color: #eab36c;
+      padding: 0 2px;
+    }
+    #mic-hint.error {
+      color: #f28b8b;
+    }
+    #wardrobe {
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .stage-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 11px;
+      border-bottom: 1px solid #202534;
+    }
+    .stage-section:last-child {
+      border-bottom: none;
+      padding-bottom: 2px;
+    }
+    .stage-section-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #8b95ab;
+    }
+    .stage-section-hint {
+      font-size: 11.5px;
+      color: #7c859a;
+      line-height: 1.35;
+    }
+    .stage-chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    #wardrobe button {
+      font: 12.5px/1.2 inherit;
+      color: #e8e6e3;
+      background: #222633;
+      border: 1px solid #353b4d;
+      border-radius: 999px;
+      padding: 6px 11px;
+      cursor: pointer;
+    }
+    #wardrobe button:hover:not(:disabled) {
+      background: #2b3040;
+    }
+    #wardrobe button[aria-pressed="true"] {
+      background: #2f5340;
+      border-color: #7fd1ae;
+      color: #e8fff4;
+    }
+    #wardrobe button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+    @media (max-width: 900px) {
+      #studio {
+        flex-direction: column;
+      }
+      #stage-pane {
+        height: 56%;
+      }
+      #sidebar {
+        width: 100%;
+        flex: 1 1 auto;
+        border-left: none;
+        border-top: 1px solid #262b38;
+      }
     }
   </style>
   <script type="importmap">
@@ -188,23 +1002,124 @@
   </script>
 </head>
 <body>
-  <h1>Chorus</h1>
-  <p id="status">Waiting for the singers.</p>
-  <div id="notes" hidden></div>
-  <div id="wardrobe"></div>
-  <div id="stage-slot">
-    <canvas id="stage" aria-label="Chorus faces"></canvas>
-    <canvas id="nyan" hidden aria-hidden="true"></canvas>
+  <div id="studio">
+    <main id="stage-pane">
+      <header id="stage-topbar">
+        <div class="brand-cluster">
+          <h1>Chorus</h1>
+          <span id="conn-pill" title="Stage server connection">
+            <span id="conn-dot"></span>
+            <span id="conn-label">Live</span>
+          </span>
+          <p id="status">Waiting for the singers.</p>
+        </div>
+        <div class="topbar-controls">
+          <div class="toolbar-group" role="group" aria-label="Stage aspect ratio">
+            <button type="button" class="seg-btn" id="aspect-9-16" aria-pressed="true">9:16 Reels</button>
+            <button type="button" class="seg-btn" id="aspect-16-9" aria-pressed="false">16:9 Wide</button>
+          </div>
+          <div class="toolbar-group" role="group" aria-label="Recording options">
+            <button type="button" class="rec-opt-btn" id="opt-rec-mic" aria-pressed="false" title="Include your microphone in recorded MP4">Mic</button>
+            <button type="button" class="rec-opt-btn" id="opt-rec-captions" aria-pressed="true" title="Show &amp; burn Reels karaoke captions">Captions</button>
+            <button type="button" class="rec-opt-btn" id="opt-rec-countdown" aria-pressed="true" title="3-2-1 countdown before recording starts">3s</button>
+          </div>
+          <button type="button" id="btn-record" title="Record synced MP4 video + Chorus audio">● Record</button>
+        </div>
+      </header>
+      <div id="stage-viewport">
+        <div id="stage-slot" data-aspect="9:16">
+          <canvas id="stage" aria-label="Chorus faces"></canvas>
+          <canvas id="nyan" hidden aria-hidden="true"></canvas>
+          <div id="notes" hidden></div>
+          <div id="rec-badge" hidden>
+            <span id="rec-badge-dot"></span>
+            <span id="rec-badge-label">REC 0:00</span>
+          </div>
+          <div id="countdown-overlay" hidden>
+            <div id="countdown-num">3</div>
+            <div id="countdown-sub">Get Ready</div>
+          </div>
+          <div id="stage-caption" hidden>
+            <span id="caption-speaker"></span>
+            <div id="caption-text"></div>
+          </div>
+          <div id="plates"></div>
+          <div id="pip" hidden>
+            <div class="viewport">
+              <video id="cam" playsinline autoplay muted></video>
+              <canvas id="cam-frame" aria-hidden="true"></canvas>
+              <canvas id="ar" aria-hidden="true"></canvas>
+            </div>
+            <div id="gesture-badge" hidden></div>
+            <div class="pip-name">You</div>
+          </div>
+        </div>
+      </div>
+    </main>
+    <aside id="sidebar">
+      <div id="sidebar-header">
+        <div id="sidebar-tabs" role="tablist" aria-label="Studio controls">
+          <button type="button" class="tab-btn" id="tab-btn-chat" role="tab" aria-selected="true" aria-controls="panel-chat">Chat</button>
+          <button type="button" class="tab-btn" id="tab-btn-stage" role="tab" aria-selected="false" aria-controls="panel-stage">Stage</button>
+        </div>
+      </div>
+      <section id="panel-chat" class="sidebar-panel" role="tabpanel">
+        <div id="chat-toolbar">
+          <select id="chat-select" aria-label="Chat history"></select>
+          <button type="button" class="mini-btn" id="btn-new-chat" title="Start new chat (keeps stage props &amp; backdrop)">+ New</button>
+          <button type="button" class="mini-btn danger" id="btn-delete-chat" title="Delete current chat (keeps stage props)">Delete</button>
+        </div>
+        <div id="chat-log" aria-live="polite">
+          <div id="chat-empty">
+            <strong>Start a scene with the Chorus</strong>
+            Type a message below, ask for a song, or switch to Stage to dress everyone up. Starting a new chat resets dialogue while keeping all worn props.
+          </div>
+        </div>
+        <div id="chat-composer">
+          <form id="chat-form">
+            <input id="chat-input" type="text" placeholder="Message the Chorus…" autocomplete="off">
+            <button type="submit" id="btn-send">Send</button>
+            <button type="button" id="btn-hush" title="Stop current speech or song immediately">Stop</button>
+          </form>
+          <div id="mic-bar">
+            <button type="button" id="btn-auto-mic" aria-pressed="false" title="Toggle continuous hands-free VAD microphone">
+              <span class="mic-dot"></span>
+              <span id="auto-mic-label">Auto Mic: Off</span>
+            </button>
+            <button type="button" id="btn-ptt" aria-pressed="false" title="Press and hold to speak without silence cutoffs (or hold Space when not typing)">
+              <span id="ptt-label">Hold to Talk</span>
+              <span class="ptt-hint" id="ptt-sub">(Space)</span>
+            </button>
+          </div>
+          <div id="mic-hint" hidden></div>
+        </div>
+      </section>
+      <section id="panel-stage" class="sidebar-panel" role="tabpanel" hidden>
+        <div id="wardrobe"></div>
+        <input id="vrm-file-input" type="file" accept=".vrm,.glb,model/gltf-binary" hidden>
+      </section>
+    </aside>
   </div>
-  <div id="plates"></div>
-  <div id="pip" hidden>
-    <div class="viewport">
-      <video id="cam" playsinline autoplay muted></video>
-      <canvas id="cam-frame" aria-hidden="true"></canvas>
-      <canvas id="ar" aria-hidden="true"></canvas>
+  <div id="preview-modal" role="dialog" aria-modal="true" aria-label="Recorded Reel Preview" hidden>
+    <div class="preview-card">
+      <div class="preview-header">
+        <div class="preview-title-wrap">
+          <strong>Reel Take Ready</strong>
+          <span id="preview-meta">MP4 · H.264 + Stereo AAC</span>
+        </div>
+        <button type="button" id="preview-close-x" aria-label="Close preview">×</button>
+      </div>
+      <div class="preview-body">
+        <video id="preview-video" controls playsinline loop></video>
+      </div>
+      <div class="preview-actions">
+        <button type="button" class="mini-btn danger" id="btn-delete-take">Delete Take</button>
+        <div class="preview-actions-right">
+          <button type="button" class="mini-btn" id="btn-close-preview">Keep &amp; Close</button>
+          <a id="btn-download-mp4" href="#" download="chorus_reel.mp4">Download MP4</a>
+        </div>
+      </div>
     </div>
-    <div id="gesture-badge" hidden></div>
-    <div class="pip-name">You</div>
   </div>
   <script type="module">
     import * as THREE from "three";
@@ -223,10 +1138,61 @@
     const PALETTE = [0x2f3d5c, 0x8d4a3a, 0x3d5c45, 0x6a4a78, 0x8a6230];
 
     const canvas = document.getElementById("stage");
+    const stageViewport = document.getElementById("stage-viewport");
+    const stageSlot = document.getElementById("stage-slot");
     const statusEl = document.getElementById("status");
+    const connPill = document.getElementById("conn-pill");
+    const connLabel = document.getElementById("conn-label");
+    const aspectBtnReels = document.getElementById("aspect-9-16");
+    const aspectBtnWide = document.getElementById("aspect-16-9");
+    const optRecMic = document.getElementById("opt-rec-mic");
+    const optRecCaptions = document.getElementById("opt-rec-captions");
+    const optRecCountdown = document.getElementById("opt-rec-countdown");
+    const btnRecord = document.getElementById("btn-record");
+    const recBadgeEl = document.getElementById("rec-badge");
+    const recBadgeLabel = document.getElementById("rec-badge-label");
+    const countdownOverlay = document.getElementById("countdown-overlay");
+    const countdownNum = document.getElementById("countdown-num");
+    const stageCaptionEl = document.getElementById("stage-caption");
+    const captionSpeakerEl = document.getElementById("caption-speaker");
+    const captionTextEl = document.getElementById("caption-text");
+    const previewModal = document.getElementById("preview-modal");
+    const previewVideo = document.getElementById("preview-video");
+    const previewMeta = document.getElementById("preview-meta");
+    const previewCloseX = document.getElementById("preview-close-x");
+    const btnClosePreview = document.getElementById("btn-close-preview");
+    const btnDeleteTake = document.getElementById("btn-delete-take");
+    const btnDownloadMp4 = document.getElementById("btn-download-mp4");
+    const tabBtnChat = document.getElementById("tab-btn-chat");
+    const tabBtnStage = document.getElementById("tab-btn-stage");
+    const panelChat = document.getElementById("panel-chat");
+    const panelStage = document.getElementById("panel-stage");
+    const chatSelect = document.getElementById("chat-select");
+    const btnNewChat = document.getElementById("btn-new-chat");
+    const btnDeleteChat = document.getElementById("btn-delete-chat");
+    const chatLogEl = document.getElementById("chat-log");
+    const chatEmptyEl = document.getElementById("chat-empty");
+    const chatForm = document.getElementById("chat-form");
+    const chatInput = document.getElementById("chat-input");
+    const btnHush = document.getElementById("btn-hush");
+    const btnAutoMic = document.getElementById("btn-auto-mic");
+    const autoMicLabel = document.getElementById("auto-mic-label");
+    const btnPtt = document.getElementById("btn-ptt");
+    const pttLabel = document.getElementById("ptt-label");
+    const pttSub = document.getElementById("ptt-sub");
+    const micHintEl = document.getElementById("mic-hint");
     const notesEl = document.getElementById("notes");
     const platesEl = document.getElementById("plates");
+    const vrmFileInput = document.getElementById("vrm-file-input");
     const gradient = toonGradient();
+    let aspectMode = "9:16";
+    let camLayout = "duet";
+    let pendingVrmIndex = 0;
+    let activeTab = "chat";
+    let lastBootId = "";
+    let pollFailures = 0;
+    let chatListKey = "";
+    let messagesKey = "";
 
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
     renderer.setClearColor(0x14161c, 1);
@@ -439,18 +1405,52 @@
       return slots.some(function (slot) { return !!slot.motionId; });
     }
 
+    function isPortraitStage() {
+      return aspectMode === "9:16" || (camera.aspect || 1) < 0.85;
+    }
+
+    function positionSlots(count) {
+      const portrait = isPortraitStage();
+      const spacing = portrait ? 0.36 : SPACING;
+      slots.forEach(function (slot, index) {
+        slot.group.visible = index < count;
+        slot.plate.hidden = index >= count;
+        if (index < count) {
+          const offset = index - (count - 1) / 2;
+          slot.group.position.x = offset * spacing;
+          if (portrait && count >= 3) {
+            const isOuter = Math.abs(offset) > 0.25;
+            slot.group.position.z = isOuter ? 0.06 : -0.16;
+            slot.group.rotation.y = isOuter ? -Math.sign(offset) * 0.12 : 0;
+          } else {
+            slot.group.position.z = 0;
+            slot.group.rotation.y = 0;
+          }
+        }
+      });
+    }
+
     function stageFrame(count, mode) {
-      const aspect = Math.max(0.6, camera.aspect || 1.6);
-      const halfWidth = (Math.max(count, 1) - 1) * SPACING / 2 + 0.58;
+      const portrait = isPortraitStage();
+      const aspect = Math.max(0.45, camera.aspect || (portrait ? 9 / 16 : 16 / 9));
+      const spacing = portrait ? 0.36 : SPACING;
+      const margin = portrait ? 0.23 : 0.58;
+      const halfWidth = (Math.max(count, 1) - 1) * spacing / 2 + margin;
       const vFov = THREE.MathUtils.degToRad(camera.fov);
       const distance = (halfWidth / aspect) / Math.tan(vFov / 2);
-      let z = Math.max(1.05, distance * 1.05);
+      let z = Math.max(1.05, distance * 1.04);
       if (mode === "body") {
-        const bodyDistance = 1.05 / Math.tan(vFov / 2);
+        const bodyDistance = (portrait ? 1.12 : 1.05) / Math.tan(vFov / 2);
         z = Math.max(z, bodyDistance);
         return {
-          position: new THREE.Vector3(0, 0.9, z),
-          target: new THREE.Vector3(0, 0.85, 0),
+          position: new THREE.Vector3(0, portrait ? 0.96 : 0.9, z),
+          target: new THREE.Vector3(0, portrait ? 0.92 : 0.85, 0),
+        };
+      }
+      if (portrait) {
+        return {
+          position: new THREE.Vector3(0, EYE_LINE - 0.10, z),
+          target: new THREE.Vector3(0, EYE_LINE - 0.18, -0.04),
         };
       }
       return {
@@ -461,6 +1461,7 @@
 
     function layout(count) {
       const mode = anyMotion() ? "body" : "face";
+      positionSlots(count);
       if (!fitted || fitCount !== count || fitMode !== mode) {
         const frame = stageFrame(count, mode);
         camera.position.copy(frame.position);
@@ -520,13 +1521,7 @@
           restPose: null,
         });
       }
-      slots.forEach(function (slot, index) {
-        slot.group.visible = index < count;
-        slot.plate.hidden = index >= count;
-        if (index < count) {
-          slot.group.position.x = (index - (count - 1) / 2) * SPACING;
-        }
-      });
+      positionSlots(count);
     }
 
     function makeFallback() {
@@ -1588,20 +2583,72 @@
     }
 
     function placePlates() {
-      const rect = canvas.getBoundingClientRect();
+      const width = canvas.clientWidth || stageSlot.clientWidth || 1;
+      const height = canvas.clientHeight || stageSlot.clientHeight || 1;
+      const portrait = isPortraitStage();
       slots.forEach(function (slot, index) {
         if (slot.plate.hidden) return;
-        const point = new THREE.Vector3(slot.group.position.x, EYE_LINE - 0.46, 0.12);
+        const yAnchor = anyMotion() ? 0.08 : (portrait ? EYE_LINE - 0.56 : EYE_LINE - 0.46);
+        const point = new THREE.Vector3(
+          slot.group.position.x,
+          yAnchor,
+          slot.group.position.z + 0.12
+        );
         point.project(camera);
-        const x = rect.left + (point.x * 0.5 + 0.5) * rect.width;
-        const y = rect.top + (-point.y * 0.5 + 0.5) * rect.height;
+        const x = (point.x * 0.5 + 0.5) * width;
+        const y = clamp((-point.y * 0.5 + 0.5) * height, 12, Math.max(12, height - 42));
         slot.plate.style.left = x + "px";
         slot.plate.style.top = y + "px";
         slot.plate.style.opacity = index < (state.heads || []).length ? "1" : "0";
       });
     }
 
+    function syncStageSlotCamAttr() {
+      const duetActive = !pipEl.hidden && camLayout === "duet";
+      stageSlot.dataset.camLayout = duetActive ? "duet" : "pip";
+    }
+
+    function setCamLayout(mode) {
+      camLayout = mode === "pip" ? "pip" : "duet";
+      wardrobeKey = "";
+      resize();
+      renderWardrobe();
+    }
+
+    function fitStageSlot() {
+      syncStageSlotCamAttr();
+      const availW = Math.max(180, stageViewport.clientWidth - 4);
+      const availH = Math.max(220, stageViewport.clientHeight - 4);
+      const targetAspect = aspectMode === "9:16" ? (9 / 16) : (16 / 9);
+      let slotW = availW;
+      let slotH = Math.round(slotW / targetAspect);
+      if (slotH > availH) {
+        slotH = availH;
+        slotW = Math.round(slotH * targetAspect);
+      }
+      stageSlot.style.width = slotW + "px";
+      stageSlot.style.height = slotH + "px";
+      stageSlot.dataset.aspect = aspectMode;
+    }
+
+    function setAspectMode(mode) {
+      aspectMode = mode === "16:9" ? "16:9" : "9:16";
+      aspectBtnReels.setAttribute("aria-pressed", aspectMode === "9:16" ? "true" : "false");
+      aspectBtnWide.setAttribute("aria-pressed", aspectMode === "16:9" ? "true" : "false");
+      resize();
+    }
+
+    function setActiveTab(tab) {
+      activeTab = tab === "chat" ? "chat" : "stage";
+      const onChat = activeTab === "chat";
+      tabBtnChat.setAttribute("aria-selected", onChat ? "true" : "false");
+      tabBtnStage.setAttribute("aria-selected", onChat ? "false" : "true");
+      panelChat.hidden = !onChat;
+      panelStage.hidden = onChat;
+    }
+
     function resize() {
+      fitStageSlot();
       const width = Math.max(1, canvas.clientWidth);
       const height = Math.max(1, canvas.clientHeight);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -1610,6 +2657,7 @@
       camera.updateProjectionMatrix();
       fitted = false;
       layout(Math.max(1, (state.heads || []).length || slots.length));
+      fitBackdrop();
       resizePip();
     }
 
@@ -1897,15 +2945,38 @@
 
     function resizePip() {
       if (pipEl.hidden) return;
-      const width = pipEl.clientWidth || 220;
+      const boxW = Math.max(1, pipEl.clientWidth || 176);
       const aspect = camVideo.videoWidth > 0 && camVideo.videoHeight > 0
         ? camVideo.videoWidth / camVideo.videoHeight
         : 4 / 3;
-      const height = Math.max(1, Math.round(width / aspect));
-      pipEl.style.height = height + "px";
+      const isDuet = camLayout === "duet";
+      let boxH;
+      if (isDuet) {
+        pipEl.style.height = "";
+        boxH = Math.max(1, pipEl.clientHeight || Math.round((stageSlot.clientHeight || 480) * 0.36));
+      } else {
+        boxH = Math.max(1, Math.round(boxW / aspect));
+        pipEl.style.height = boxH + "px";
+      }
+      let coverW = boxW;
+      let coverH = boxH;
+      if (isDuet) {
+        if ((boxW / boxH) > aspect) {
+          coverW = boxW;
+          coverH = Math.max(1, Math.round(boxW / aspect));
+        } else {
+          coverH = boxH;
+          coverW = Math.max(1, Math.round(boxH * aspect));
+        }
+      }
+      camFrameCanvas.style.width = coverW + "px";
+      camFrameCanvas.style.height = coverH + "px";
+      arCanvas.style.width = coverW + "px";
+      arCanvas.style.height = coverH + "px";
+
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const frameW = camVideo.videoWidth > 0 ? camVideo.videoWidth : Math.max(1, Math.round(width * dpr));
-      const frameH = camVideo.videoHeight > 0 ? camVideo.videoHeight : Math.max(1, Math.round(height * dpr));
+      const frameW = camVideo.videoWidth > 0 ? camVideo.videoWidth : Math.max(1, Math.round(coverW * dpr));
+      const frameH = camVideo.videoHeight > 0 ? camVideo.videoHeight : Math.max(1, Math.round(coverH * dpr));
       if (camFrameCanvas.width !== frameW || camFrameCanvas.height !== frameH) {
         camFrameCanvas.width = frameW;
         camFrameCanvas.height = frameH;
@@ -1914,7 +2985,7 @@
         }
       }
       arRenderer.setPixelRatio(dpr);
-      arRenderer.setSize(width, height, false);
+      arRenderer.setSize(coverW, coverH, false);
       arCamera.aspect = aspect;
       arCamera.fov = AR_FOV;
       arCamera.updateProjectionMatrix();
@@ -2242,6 +3313,7 @@
       if (faceOccluder) faceOccluder.visible = false;
       resetGestureHold();
       pipEl.hidden = true;
+      resize();
       wardrobeKey = "";
       renderWardrobe();
     }
@@ -2272,7 +3344,7 @@
         clearPoseFilters();
         cameraRunning = true;
         pipEl.hidden = false;
-        resizePip();
+        resize();
         drawCamFrame();
       } catch (err) {
         cameraError = err && err.message ? err.message : "Camera unavailable";
@@ -2427,6 +3499,73 @@
       renderWardrobe();
     }
 
+    async function uploadVrmFile(index, file) {
+      if (!file) return;
+      try {
+        const buffer = await file.arrayBuffer();
+        const response = await fetch("/models/" + index, {
+          method: "POST",
+          headers: { "Content-Type": "model/gltf-binary" },
+          body: buffer,
+        });
+        if (response.ok) {
+          const next = await response.json();
+          state = next;
+          stateAt = performance.now();
+          syncModels(state.heads || []);
+          wardrobeKey = "";
+          renderWardrobe();
+          return;
+        }
+      } catch (_err) {
+        // Fall back to transient blob URL if offline.
+      }
+      if (slots[index]) loadModel(slots[index], URL.createObjectURL(file));
+    }
+
+    async function resetVrmModel(index) {
+      try {
+        const response = await fetch("/models/" + index + "/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (!response.ok) return;
+        const next = await response.json();
+        state = next;
+        stateAt = performance.now();
+        syncModels(state.heads || []);
+        wardrobeKey = "";
+        renderWardrobe();
+      } catch (_err) {}
+    }
+
+    vrmFileInput.addEventListener("change", function () {
+      const file = vrmFileInput.files && vrmFileInput.files[0];
+      vrmFileInput.value = "";
+      if (file) uploadVrmFile(pendingVrmIndex, file);
+    });
+
+    function makeStageSection(title, hintText) {
+      const sec = document.createElement("div");
+      sec.className = "stage-section";
+      const lbl = document.createElement("div");
+      lbl.className = "stage-section-label";
+      lbl.textContent = title;
+      sec.appendChild(lbl);
+      if (hintText) {
+        const hint = document.createElement("div");
+        hint.className = "stage-section-hint";
+        hint.textContent = hintText;
+        sec.appendChild(hint);
+      }
+      const row = document.createElement("div");
+      row.className = "stage-chip-row";
+      sec.appendChild(row);
+      wardrobeEl.appendChild(sec);
+      return row;
+    }
+
     function renderWardrobe() {
       const targets = knownTargets();
       if (targets.indexOf(selectedTarget) < 0) selectedTarget = "You";
@@ -2435,10 +3574,11 @@
         selected: selectedTarget,
         camera: cameraRunning,
         starting: cameraStarting,
+        camLayout: camLayout,
         error: cameraError,
         gestureError: gestureError,
         you: propsFor("You"),
-        heads: (state.heads || []).map(function (head) { return [head.name, head.props || []]; }),
+        heads: (state.heads || []).map(function (head) { return [head.name, head.props || [], Boolean(head.custom_model)]; }),
         catalog: propNames(),
         motions: (state.motions || []).map(function (motion) { return [motion.id, motion.url || ""]; }),
         playing: slots.map(function (slot) { return slot.motionId || ""; }),
@@ -2449,6 +3589,8 @@
       wardrobeKey = signature;
       pipEl.classList.toggle("selected", selectedTarget === "You");
       wardrobeEl.replaceChildren();
+
+      const camRow = makeStageSection("Camera & Framing", null);
       const cameraButton = document.createElement("button");
       cameraButton.type = "button";
       cameraButton.textContent = cameraRunning ? "Cam On" : (cameraStarting ? "Cam…" : "Cam Off");
@@ -2459,15 +3601,35 @@
         if (cameraRunning) stopCamera();
         else startCamera();
       });
-      wardrobeEl.appendChild(cameraButton);
+      camRow.appendChild(cameraButton);
+
+      const duetBtn = document.createElement("button");
+      duetBtn.type = "button";
+      duetBtn.textContent = "Duet Split";
+      duetBtn.setAttribute("aria-pressed", camLayout === "duet" ? "true" : "false");
+      duetBtn.title = "Top 64% Chorus + bottom 36% mirrored camera";
+      duetBtn.addEventListener("click", function () { setCamLayout("duet"); });
+      camRow.appendChild(duetBtn);
+
+      const pipModeBtn = document.createElement("button");
+      pipModeBtn.type = "button";
+      pipModeBtn.textContent = "Floating PiP";
+      pipModeBtn.setAttribute("aria-pressed", camLayout === "pip" ? "true" : "false");
+      pipModeBtn.title = "Corner picture-in-picture camera card";
+      pipModeBtn.addEventListener("click", function () { setCamLayout("pip"); });
+      camRow.appendChild(pipModeBtn);
+
+      const targetRow = makeStageSection("Target", null);
       targets.forEach(function (name) {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = name === "all" ? "All" : name;
         button.setAttribute("aria-pressed", selectedTarget === name ? "true" : "false");
         button.addEventListener("click", function () { selectTarget(name); });
-        wardrobeEl.appendChild(button);
+        targetRow.appendChild(button);
       });
+
+      const propRow = makeStageSection("Wardrobe Props", null);
       propNames().forEach(function (prop) {
         const button = document.createElement("button");
         button.type = "button";
@@ -2475,13 +3637,18 @@
         button.textContent = PROP_LABELS[prop] || (spec && spec.label) || prop;
         button.setAttribute("aria-pressed", targetWears(prop) ? "true" : "false");
         button.addEventListener("click", function () { postProp(selectedTarget, prop, "toggle"); });
-        wardrobeEl.appendChild(button);
+        propRow.appendChild(button);
       });
       const clearButton = document.createElement("button");
       clearButton.type = "button";
       clearButton.textContent = "Clear";
       clearButton.addEventListener("click", function () { postProp(selectedTarget, null, "clear"); });
-      wardrobeEl.appendChild(clearButton);
+      propRow.appendChild(clearButton);
+
+      const motionRow = makeStageSection(
+        "Motions & Effects",
+        selectedTarget === "You" ? "Select Ada, Bea, Cal, or All to trigger body motions." : null
+      );
       const singerSelected = selectedTarget !== "You";
       (state.motions || []).forEach(function (motion) {
         const button = document.createElement("button");
@@ -2503,7 +3670,7 @@
           layout(Math.max(1, (state.heads || []).length));
           renderWardrobe();
         });
-        wardrobeEl.appendChild(button);
+        motionRow.appendChild(button);
       });
       const restButton = document.createElement("button");
       restButton.type = "button";
@@ -2518,7 +3685,16 @@
         layout(Math.max(1, (state.heads || []).length));
         renderWardrobe();
       });
-      wardrobeEl.appendChild(restButton);
+      motionRow.appendChild(restButton);
+
+      const placeRow = makeStageSection("Backdrops", null);
+      const studioButton = document.createElement("button");
+      studioButton.type = "button";
+      studioButton.textContent = "Studio";
+      const atStudio = !state.place || state.place.id === "studio";
+      studioButton.setAttribute("aria-pressed", atStudio ? "true" : "false");
+      studioButton.addEventListener("click", function () { postPlace("studio"); });
+      placeRow.appendChild(studioButton);
       (state.places || []).forEach(function (place) {
         const button = document.createElement("button");
         button.type = "button";
@@ -2530,15 +3706,30 @@
           button.title = "Put " + place.file + " in voice_llm/places/";
         }
         button.addEventListener("click", function () { postPlace(place.id); });
-        wardrobeEl.appendChild(button);
+        placeRow.appendChild(button);
       });
-      const studioButton = document.createElement("button");
-      studioButton.type = "button";
-      studioButton.textContent = "Studio";
-      const atStudio = !state.place || state.place.id === "studio";
-      studioButton.setAttribute("aria-pressed", atStudio ? "true" : "false");
-      studioButton.addEventListener("click", function () { postPlace("studio"); });
-      wardrobeEl.appendChild(studioButton);
+
+      if ((state.heads || []).length > 0) {
+        const vrmRow = makeStageSection("Custom Avatars (.vrm)", "Drag & drop a .vrm onto a singer, or choose a file (persists across restarts):");
+        (state.heads || []).forEach(function (head, idx) {
+          const uploadBtn = document.createElement("button");
+          uploadBtn.type = "button";
+          uploadBtn.textContent = head.name + " .vrm…";
+          uploadBtn.setAttribute("aria-pressed", head.custom_model ? "true" : "false");
+          uploadBtn.addEventListener("click", function () {
+            pendingVrmIndex = idx;
+            vrmFileInput.click();
+          });
+          vrmRow.appendChild(uploadBtn);
+          if (head.custom_model) {
+            const rst = document.createElement("button");
+            rst.type = "button";
+            rst.textContent = "Reset " + head.name;
+            rst.addEventListener("click", function () { resetVrmModel(idx); });
+            vrmRow.appendChild(rst);
+          }
+        });
+      }
     }
 
     function postPlace(placeId) {
@@ -2575,11 +3766,13 @@
       tickPops(scene, dt);
       tickPops(userRig, dt);
       tickNyan(now);
+      renderLiveCaption(now);
       controls.update();
       fitBackdrop();
       renderer.render(scene, camera);
       if (cameraRunning && !pipEl.hidden) arRenderer.render(arScene, arCamera);
       placePlates();
+      if (recMediaActive) compositeRecordingFrame();
     }
 
     canvas.addEventListener("dblclick", function () {
@@ -2598,14 +3791,837 @@
       const rect = canvas.getBoundingClientRect();
       const count = Math.max(1, (state.heads || []).length);
       const index = clamp(Math.floor((event.clientX - rect.left) / (rect.width / count)), 0, count - 1);
-      loadModel(slots[index], URL.createObjectURL(file));
+      uploadVrmFile(index, file);
     });
+
+    function speakerClass(name) {
+      const heads = state.heads || [];
+      const idx = heads.findIndex(function (h) { return h.name === name; });
+      return idx >= 0 ? "spk-" + (idx % 3) : "";
+    }
+
+    function formatCastNames(heads) {
+      const names = (heads || []).map(function (h) { return h && h.name; }).filter(Boolean);
+      if (!names.length) return "the Chorus";
+      if (names.length === 1) return names[0];
+      return names.slice(0, -1).join(", ") + " & " + names[names.length - 1];
+    }
+
+    function renderChatPanel(snapshot) {
+      const castNames = formatCastNames(snapshot && snapshot.heads);
+      const nextPlaceholder = "Message " + castNames + "…";
+      if (chatInput && chatInput.placeholder !== nextPlaceholder) {
+        chatInput.placeholder = nextPlaceholder;
+      }
+      const emptyTitle = chatEmptyEl && chatEmptyEl.querySelector("strong");
+      if (emptyTitle) {
+        const nextTitle = "Start a scene with " + castNames;
+        if (emptyTitle.textContent !== nextTitle) emptyTitle.textContent = nextTitle;
+      }
+      const chats = (snapshot && snapshot.chats) || [];
+      const activeId = (snapshot && snapshot.chat_id) || "";
+      const listSig = JSON.stringify([activeId, chats.map(function (c) { return [c.id, c.title, c.count]; })]);
+      if (listSig !== chatListKey && document.activeElement !== chatSelect) {
+        chatListKey = listSig;
+        chatSelect.replaceChildren();
+        chats.forEach(function (item) {
+          const opt = document.createElement("option");
+          opt.value = item.id;
+          const suffix = item.count ? " (" + item.count + ")" : "";
+          opt.textContent = (item.title || "New Chat") + suffix;
+          opt.selected = item.id === activeId;
+          chatSelect.appendChild(opt);
+        });
+      }
+
+      const messages = (snapshot && snapshot.messages) || [];
+      const msgSig = JSON.stringify([activeId, messages]);
+      if (msgSig === messagesKey) return;
+      const nearBottom = (chatLogEl.scrollHeight - chatLogEl.scrollTop - chatLogEl.clientHeight) < 64;
+      messagesKey = msgSig;
+      chatLogEl.replaceChildren();
+      if (!messages.length) {
+        chatEmptyEl.hidden = false;
+        chatLogEl.appendChild(chatEmptyEl);
+        return;
+      }
+      chatEmptyEl.hidden = true;
+      messages.forEach(function (msg) {
+        const row = document.createElement("div");
+        const isUser = msg.role === "user";
+        row.className = "msg-row " + (isUser ? "user" : "singer") + (msg.kind === "gesture" ? " gesture" : "");
+
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        const spk = document.createElement("span");
+        spk.className = "msg-speaker " + (isUser ? "" : speakerClass(msg.speaker));
+        spk.textContent = msg.speaker || (isUser ? "You" : "Singer");
+        meta.appendChild(spk);
+
+        if (msg.kind === "sing") {
+          const tag = document.createElement("span");
+          tag.className = "msg-tag";
+          tag.textContent = "♪ Singing";
+          meta.appendChild(tag);
+        } else if (msg.kind === "rap") {
+          const tag = document.createElement("span");
+          tag.className = "msg-tag";
+          tag.textContent = "Rap";
+          meta.appendChild(tag);
+        }
+        if (msg.emotion) {
+          const emo = document.createElement("span");
+          emo.className = "msg-tag";
+          emo.textContent = msg.emotion;
+          meta.appendChild(emo);
+        }
+        row.appendChild(meta);
+
+        if (msg.text) {
+          const bubble = document.createElement("div");
+          bubble.className = "msg-bubble";
+          bubble.textContent = msg.text;
+          row.appendChild(bubble);
+        }
+
+        const actions = msg.actions || [];
+        if (actions.length) {
+          const actWrap = document.createElement("div");
+          actWrap.className = "msg-actions";
+          actions.forEach(function (act) {
+            const chip = document.createElement("span");
+            chip.className = "msg-action-chip";
+            chip.textContent = act;
+            actWrap.appendChild(chip);
+          });
+          row.appendChild(actWrap);
+        }
+
+        chatLogEl.appendChild(row);
+      });
+      if (nearBottom) {
+        chatLogEl.scrollTop = chatLogEl.scrollHeight;
+      }
+    }
+
+    async function postChatAction(path, bodyObj) {
+      try {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(bodyObj || {}),
+        });
+        if (!response.ok) return;
+        const next = await response.json();
+        state = next;
+        stateAt = performance.now();
+        renderChatPanel(state);
+        renderMicBar(state);
+        renderNotes(state);
+        syncModels(state.heads || []);
+        syncUserProps();
+        wardrobeKey = "";
+        renderWardrobe();
+      } catch (err) {
+        // Poll will resync on transient errors.
+      }
+    }
+
+    chatForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      const text = (chatInput.value || "").trim();
+      if (!text) return;
+      chatInput.value = "";
+      postChatAction("/chat", { text: text });
+    });
+
+    btnHush.addEventListener("click", function () {
+      postChatAction("/chat/hush", {});
+    });
+
+    btnNewChat.addEventListener("click", function () {
+      messagesKey = "";
+      postChatAction("/chat/new", {});
+    });
+
+    btnDeleteChat.addEventListener("click", function () {
+      messagesKey = "";
+      postChatAction("/chat/delete", { chat_id: state.chat_id || null });
+    });
+
+    let pttPressedLocal = false;
+
+    function renderMicBar(snapshot) {
+      const mic = (snapshot && snapshot.mic) || {};
+      const isAuto = mic.mode === "auto";
+      const isWarming = Boolean(mic.warming);
+      const isHolding = pttPressedLocal || Boolean(mic.ptt_active);
+      btnAutoMic.setAttribute("aria-pressed", isAuto ? "true" : "false");
+      btnAutoMic.classList.toggle("warming", isWarming);
+      autoMicLabel.textContent = isAuto ? "Auto Mic: On" : "Auto Mic: Off";
+
+      btnPtt.setAttribute("aria-pressed", isHolding ? "true" : "false");
+      btnPtt.classList.toggle("holding", isHolding);
+      pttLabel.textContent = isHolding ? "● Recording…" : "Hold to Talk";
+      pttSub.textContent = isHolding ? "Release to send" : "(Space)";
+
+      if (mic.error) {
+        micHintEl.hidden = false;
+        micHintEl.className = "error";
+        micHintEl.textContent = "Mic error: " + mic.error;
+      } else if (isWarming) {
+        micHintEl.hidden = false;
+        micHintEl.className = "";
+        micHintEl.textContent = "Warming speech models…";
+      } else {
+        micHintEl.hidden = true;
+        micHintEl.textContent = "";
+      }
+    }
+
+    btnAutoMic.addEventListener("click", function () {
+      const current = (state.mic && state.mic.mode) || "off";
+      const nextMode = current === "auto" ? "off" : "auto";
+      postChatAction("/mic", { mode: nextMode });
+    });
+
+    function beginPtt() {
+      if (pttPressedLocal) return;
+      pttPressedLocal = true;
+      renderMicBar(state);
+      postChatAction("/mic/ptt", { active: true });
+    }
+
+    function endPtt() {
+      if (!pttPressedLocal && !(state.mic && state.mic.ptt_active)) return;
+      pttPressedLocal = false;
+      renderMicBar(state);
+      postChatAction("/mic/ptt", { active: false });
+    }
+
+    btnPtt.addEventListener("pointerdown", function (event) {
+      if (event.button !== 0 && event.pointerType === "mouse") return;
+      event.preventDefault();
+      if (btnPtt.setPointerCapture) {
+        try { btnPtt.setPointerCapture(event.pointerId); } catch (_e) {}
+      }
+      beginPtt();
+    });
+    btnPtt.addEventListener("pointerup", function () { endPtt(); });
+    btnPtt.addEventListener("pointercancel", function () { endPtt(); });
+    btnPtt.addEventListener("lostpointercapture", function () { endPtt(); });
+    window.addEventListener("blur", function () { endPtt(); });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) endPtt();
+    });
+
+    function isEditableTarget(el) {
+      if (!el) return false;
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON") return true;
+      return Boolean(el.isContentEditable);
+    }
+
+    window.addEventListener("keydown", function (event) {
+      if (event.code !== "Space" || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableTarget(document.activeElement)) return;
+      event.preventDefault();
+      beginPtt();
+    });
+
+    window.addEventListener("keyup", function (event) {
+      if (event.code !== "Space") return;
+      if (pttPressedLocal) {
+        event.preventDefault();
+        endPtt();
+      }
+    });
+
+    chatSelect.addEventListener("change", function () {
+      if (!chatSelect.value) return;
+      messagesKey = "";
+      postChatAction("/chat/select", { chat_id: chatSelect.value });
+    });
+
+    let recIncludeMic = false;
+    let recCaptionsOn = true;
+    let recCountdownOn = true;
+    let recCountdownTimer = 0;
+    let recCountdownVal = 0;
+    let recMediaActive = false;
+    let recSaving = false;
+    let recStartedAtMs = 0;
+    let recTickTimer = 0;
+    let recMediaRecorder = null;
+    let recStream = null;
+    let recChunks = [];
+    let recMimeType = "video/webm";
+    let currentPreviewFilename = "";
+    const compositorCanvas = document.createElement("canvas");
+    compositorCanvas.width = 1080;
+    compositorCanvas.height = 1920;
+    const compositorCtx = compositorCanvas.getContext("2d");
+
+    function formatClockSec(sec) {
+      const total = Math.max(0, Math.floor(sec));
+      const m = Math.floor(total / 60);
+      const s = total % 60;
+      return m + ":" + (s < 10 ? "0" + s : s);
+    }
+
+    let captionKey = "";
+
+    function activeCaptionWord(words, elapsed) {
+      let active = null;
+      for (let i = 0; i < words.length; i += 1) {
+        const word = words[i];
+        const dur = Math.max(0.05, word.duration || 0);
+        if (word.t <= elapsed && elapsed < word.t + dur) {
+          if (!active || word.t >= active.t) active = word;
+        }
+      }
+      if (active) return active;
+      let held = null;
+      let heldEnd = -Infinity;
+      for (let i = 0; i < words.length; i += 1) {
+        const word = words[i];
+        const end = word.t + Math.max(0.05, word.duration || 0);
+        if (end <= elapsed && elapsed - end < 0.28 && end > heldEnd) {
+          held = word;
+          heldEnd = end;
+        }
+      }
+      return held;
+    }
+
+    function phraseAround(words, active) {
+      const mine = words.filter(function (word) { return word.speaker === active.speaker; });
+      mine.sort(function (a, b) { return a.t - b.t; });
+      const idx = mine.indexOf(active);
+      if (idx < 0) return [active];
+      let start = idx;
+      while (start > 0 && idx - start < 5) {
+        const prev = mine[start - 1];
+        const gap = mine[start].t - (prev.t + Math.max(0.05, prev.duration || 0));
+        if (gap > 0.55) break;
+        start -= 1;
+      }
+      let end = idx;
+      while (end + 1 < mine.length && end - idx < 3) {
+        const cur = mine[end];
+        const gap = mine[end + 1].t - (cur.t + Math.max(0.05, cur.duration || 0));
+        if (gap > 0.55) break;
+        end += 1;
+      }
+      while (end - start + 1 > 8) {
+        if (idx - start >= end - idx) start += 1;
+        else end -= 1;
+      }
+      return mine.slice(start, end + 1);
+    }
+
+    function liveCaption(now) {
+      const elapsed = (now - stateAt) / 1000;
+      const words = state.captions || [];
+      if (!words.length) return null;
+      const active = activeCaptionWord(words, elapsed);
+      if (!active) return null;
+      const phrase = phraseAround(words, active);
+      return {
+        speaker: active.speaker,
+        words: phrase,
+        activeIndex: phrase.indexOf(active),
+        elapsed: elapsed,
+      };
+    }
+
+    function renderLiveCaption(now) {
+      if (!recCaptionsOn) {
+        stageCaptionEl.hidden = true;
+        captionKey = "";
+        return;
+      }
+      const cap = liveCaption(now);
+      if (!cap) {
+        stageCaptionEl.hidden = true;
+        captionTextEl.replaceChildren();
+        captionKey = "";
+        return;
+      }
+      const key = cap.speaker + "\n" + cap.words.map(function (word) { return word.text; }).join(" ") + "\n" + cap.activeIndex;
+      if (key === captionKey && !stageCaptionEl.hidden) return;
+      captionKey = key;
+      stageCaptionEl.hidden = false;
+      captionSpeakerEl.textContent = cap.speaker;
+      captionTextEl.replaceChildren();
+      cap.words.forEach(function (word, index) {
+        if (index) captionTextEl.appendChild(document.createTextNode(" "));
+        const span = document.createElement("span");
+        const end = word.t + Math.max(0.05, word.duration || 0);
+        let cls = "cap-word";
+        if (index === cap.activeIndex) cls += " on";
+        else if (end <= cap.elapsed) cls += " said";
+        span.className = cls;
+        span.textContent = word.text;
+        captionTextEl.appendChild(span);
+      });
+    }
+
+    function renderStageCaption() {
+      renderLiveCaption(performance.now());
+    }
+
+    function drawRoundedRectPath(ctx, x, y, w, h, r) {
+      const rad = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rad, y);
+      ctx.arcTo(x + w, y, x + w, y + h, rad);
+      ctx.arcTo(x + w, y + h, x, y + h, rad);
+      ctx.arcTo(x, y + h, x, y, rad);
+      ctx.arcTo(x, y, x + w, y, rad);
+      ctx.closePath();
+    }
+
+    function compositeRecordingFrame() {
+      if (!compositorCtx) return;
+      const outW = compositorCanvas.width;
+      const outH = compositorCanvas.height;
+      compositorCtx.fillStyle = "#14161c";
+      compositorCtx.fillRect(0, 0, outW, outH);
+
+      const duetActive = !pipEl.hidden && camLayout === "duet";
+      const chorusH = duetActive ? Math.round(outH * 0.64) : outH;
+
+      compositorCtx.drawImage(canvas, 0, 0, outW, chorusH);
+      if (!nyanCanvas.hidden && nyanCanvas.width > 0 && nyanCanvas.height > 0) {
+        compositorCtx.drawImage(nyanCanvas, 0, 0, outW, chorusH);
+      }
+
+      const domW = Math.max(1, canvas.clientWidth || stageSlot.clientWidth || 1);
+      const domH = Math.max(1, canvas.clientHeight || stageSlot.clientHeight || 1);
+      const scaleX = outW / domW;
+      const scaleY = chorusH / domH;
+      const heads = state.heads || [];
+      slots.forEach(function (slot, idx) {
+        if (idx >= heads.length || slot.plate.hidden) return;
+        const px = parseFloat(slot.plate.style.left || "0") * scaleX;
+        const py = parseFloat(slot.plate.style.top || "0") * scaleY;
+        const nameTxt = heads[idx].name || "";
+        const subTxt = heads[idx].emotion ? (heads[idx].viseme + " · " + heads[idx].emotion) : (heads[idx].viseme || "rest");
+        compositorCtx.save();
+        compositorCtx.font = "700 28px -apple-system, BlinkMacSystemFont, sans-serif";
+        const w1 = compositorCtx.measureText(nameTxt).width;
+        compositorCtx.font = "500 21px -apple-system, BlinkMacSystemFont, sans-serif";
+        const w2 = compositorCtx.measureText(subTxt).width;
+        const pillW = Math.max(w1, w2) + 36;
+        const pillH = 62;
+        drawRoundedRectPath(compositorCtx, px - pillW / 2, py, pillW, pillH, 30);
+        compositorCtx.fillStyle = "rgba(16, 18, 25, 0.58)";
+        compositorCtx.fill();
+        compositorCtx.textAlign = "center";
+        compositorCtx.textBaseline = "top";
+        compositorCtx.font = "700 28px -apple-system, BlinkMacSystemFont, sans-serif";
+        compositorCtx.fillStyle = "#f2f4f8";
+        compositorCtx.fillText(nameTxt, px, py + 7);
+        compositorCtx.font = "500 20px -apple-system, BlinkMacSystemFont, sans-serif";
+        compositorCtx.fillStyle = "#c2c6d1";
+        compositorCtx.fillText(subTxt, px, py + 36);
+        compositorCtx.restore();
+      });
+
+      if (!pipEl.hidden && camFrameCanvas.width > 0 && camFrameCanvas.height > 0) {
+        const camAspect = camFrameCanvas.width / camFrameCanvas.height;
+        if (duetActive) {
+          const zoneY = chorusH;
+          const zoneH = outH - chorusH;
+          let cW = outW;
+          let cH = Math.round(outW / camAspect);
+          if (cH < zoneH) {
+            cH = zoneH;
+            cW = Math.round(zoneH * camAspect);
+          }
+          compositorCtx.save();
+          compositorCtx.beginPath();
+          compositorCtx.rect(0, zoneY, outW, zoneH);
+          compositorCtx.clip();
+          compositorCtx.translate(outW, 0);
+          compositorCtx.scale(-1, 1);
+          const drawX = Math.round((outW - cW) / 2);
+          const drawY = Math.round(zoneY + (zoneH - cH) / 2);
+          compositorCtx.drawImage(camFrameCanvas, drawX, drawY, cW, cH);
+          if (arCanvas.width > 0 && arCanvas.height > 0) {
+            compositorCtx.drawImage(arCanvas, drawX, drawY, cW, cH);
+          }
+          compositorCtx.restore();
+
+          compositorCtx.fillStyle = "rgba(255, 255, 255, 0.2)";
+          compositorCtx.fillRect(0, zoneY, outW, 2);
+          compositorCtx.save();
+          compositorCtx.font = "600 26px -apple-system, BlinkMacSystemFont, sans-serif";
+          compositorCtx.textAlign = "center";
+          compositorCtx.fillStyle = "#ffffff";
+          compositorCtx.shadowColor = "rgba(0,0,0,0.85)";
+          compositorCtx.shadowBlur = 6;
+          compositorCtx.fillText("You", outW / 2, outH - 24);
+          compositorCtx.restore();
+        } else {
+          const slotW = Math.max(1, stageSlot.clientWidth || 1);
+          const slotScale = outW / slotW;
+          const cardW = Math.round((pipEl.clientWidth || 176) * slotScale);
+          const cardH = Math.round(cardW / camAspect);
+          const cardX = outW - cardW - Math.round(14 * slotScale);
+          const cardY = outH - cardH - Math.round(14 * slotScale);
+          compositorCtx.save();
+          drawRoundedRectPath(compositorCtx, cardX, cardY, cardW, cardH, Math.round(14 * slotScale));
+          compositorCtx.clip();
+          compositorCtx.translate(cardX * 2 + cardW, 0);
+          compositorCtx.scale(-1, 1);
+          compositorCtx.drawImage(camFrameCanvas, cardX, cardY, cardW, cardH);
+          if (arCanvas.width > 0 && arCanvas.height > 0) {
+            compositorCtx.drawImage(arCanvas, cardX, cardY, cardW, cardH);
+          }
+          compositorCtx.restore();
+          compositorCtx.save();
+          drawRoundedRectPath(compositorCtx, cardX, cardY, cardW, cardH, Math.round(14 * slotScale));
+          compositorCtx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+          compositorCtx.lineWidth = 3;
+          compositorCtx.stroke();
+          compositorCtx.font = "600 24px -apple-system, BlinkMacSystemFont, sans-serif";
+          compositorCtx.textAlign = "center";
+          compositorCtx.fillStyle = "#ffffff";
+          compositorCtx.fillText("You", cardX + cardW / 2, cardY + cardH - 14);
+          compositorCtx.restore();
+        }
+      }
+
+      if (recCaptionsOn) {
+        const cap = liveCaption(performance.now());
+        if (cap && cap.words.length) {
+          compositorCtx.save();
+          const fontPx = outW < 1200 ? 46 : 42;
+          compositorCtx.font = "800 " + fontPx + "px -apple-system, BlinkMacSystemFont, sans-serif";
+          const maxText = outW * 0.86;
+          let shown = cap.words.slice();
+          let activeIndex = cap.activeIndex;
+          function lineWidth(items) {
+            return compositorCtx.measureText(items.map(function (word) { return word.text; }).join(" ")).width;
+          }
+          while (shown.length > 1 && lineWidth(shown) > maxText) {
+            if (activeIndex > 0) {
+              shown = shown.slice(1);
+              activeIndex -= 1;
+            } else {
+              shown = shown.slice(0, -1);
+            }
+          }
+          const line = shown.map(function (word) { return word.text; }).join(" ");
+          const lineH = Math.round(fontPx * 1.26);
+          const blockH = lineH + 26;
+          const boxW = Math.min(outW * 0.92, Math.max(140, compositorCtx.measureText(line).width + 48));
+          const bottomPad = duetActive ? 116 : 132;
+          const boxY = Math.max(40, chorusH - bottomPad - blockH);
+          const boxX = (outW - boxW) / 2;
+
+          compositorCtx.font = "700 24px -apple-system, BlinkMacSystemFont, sans-serif";
+          const spkLabel = String(cap.speaker || "Chorus").toUpperCase();
+          const spkW = compositorCtx.measureText(spkLabel).width + 32;
+          drawRoundedRectPath(compositorCtx, (outW - spkW) / 2, boxY - 40, spkW, 34, 17);
+          compositorCtx.fillStyle = "rgba(17, 20, 29, 0.85)";
+          compositorCtx.fill();
+          compositorCtx.textAlign = "center";
+          compositorCtx.textBaseline = "middle";
+          compositorCtx.fillStyle = "#8ee3be";
+          compositorCtx.fillText(spkLabel, outW / 2, boxY - 23);
+
+          drawRoundedRectPath(compositorCtx, boxX, boxY, boxW, blockH, 22);
+          compositorCtx.fillStyle = "rgba(12, 14, 20, 0.60)";
+          compositorCtx.fill();
+
+          compositorCtx.font = "800 " + fontPx + "px -apple-system, BlinkMacSystemFont, sans-serif";
+          compositorCtx.textBaseline = "top";
+          compositorCtx.lineJoin = "round";
+          compositorCtx.lineWidth = 9;
+          compositorCtx.strokeStyle = "rgba(0, 0, 0, 0.92)";
+          const widths = shown.map(function (word) { return compositorCtx.measureText(word.text).width; });
+          const spaceW = compositorCtx.measureText(" ").width;
+          const totalW = widths.reduce(function (sum, w) { return sum + w; }, 0) + spaceW * Math.max(0, shown.length - 1);
+          let cursor = (outW - totalW) / 2;
+          const ly = boxY + 13;
+          shown.forEach(function (word, idx) {
+            compositorCtx.textAlign = "left";
+            compositorCtx.fillStyle = idx === activeIndex ? "#ffe56a" : (idx < activeIndex ? "#ffffff" : "rgba(255,255,255,0.62)");
+            compositorCtx.strokeText(word.text, cursor, ly);
+            compositorCtx.fillText(word.text, cursor, ly);
+            cursor += widths[idx] + spaceW;
+          });
+          compositorCtx.restore();
+        }
+      }
+    }
+
+    function updateRecButtonUI() {
+      optRecMic.setAttribute("aria-pressed", recIncludeMic ? "true" : "false");
+      optRecCaptions.setAttribute("aria-pressed", recCaptionsOn ? "true" : "false");
+      optRecCountdown.setAttribute("aria-pressed", recCountdownOn ? "true" : "false");
+
+      if (recSaving) {
+        btnRecord.disabled = true;
+        btnRecord.className = "";
+        btnRecord.textContent = "Saving MP4…";
+        recBadgeEl.hidden = true;
+        countdownOverlay.hidden = true;
+        return;
+      }
+      btnRecord.disabled = false;
+      if (recCountdownTimer) {
+        btnRecord.className = "countdown";
+        btnRecord.textContent = "Cancel (" + recCountdownVal + ")";
+        countdownOverlay.hidden = false;
+        countdownNum.textContent = String(recCountdownVal);
+        recBadgeEl.hidden = true;
+        return;
+      }
+      countdownOverlay.hidden = true;
+      if (recMediaActive) {
+        const sec = (performance.now() - recStartedAtMs) / 1000;
+        const clk = formatClockSec(sec);
+        btnRecord.className = "recording";
+        btnRecord.textContent = "■ Stop " + clk;
+        recBadgeEl.hidden = false;
+        recBadgeLabel.textContent = "REC " + clk;
+        return;
+      }
+      btnRecord.className = "";
+      btnRecord.textContent = "● Record";
+      recBadgeEl.hidden = true;
+    }
+
+    function pickSupportedRecorderMime() {
+      if (typeof MediaRecorder === "undefined") return "";
+      const candidates = [
+        "video/webm;codecs=vp8",
+        "video/webm;codecs=vp9",
+        "video/webm",
+        "video/mp4",
+      ];
+      for (let i = 0; i < candidates.length; i += 1) {
+        if (!MediaRecorder.isTypeSupported || MediaRecorder.isTypeSupported(candidates[i])) {
+          return candidates[i];
+        }
+      }
+      return "";
+    }
+
+    async function beginRecordingNow() {
+      if (recMediaActive || recSaving) return;
+      if (aspectMode === "9:16") {
+        compositorCanvas.width = 1080;
+        compositorCanvas.height = 1920;
+      } else {
+        compositorCanvas.width = 1920;
+        compositorCanvas.height = 1080;
+      }
+
+      try {
+        const startResp = await fetch("/record/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ include_mic: recIncludeMic }),
+        });
+        if (!startResp.ok) return;
+      } catch (_err) {
+        return;
+      }
+
+      try {
+        // Prime first frame onto compositor before starting stream capture.
+        renderer.render(scene, camera);
+        if (cameraRunning && !pipEl.hidden) arRenderer.render(arScene, arCamera);
+        placePlates();
+        compositeRecordingFrame();
+
+        recChunks = [];
+        recMimeType = pickSupportedRecorderMime() || "video/webm";
+        recStream = compositorCanvas.captureStream(30);
+        const opts = { videoBitsPerSecond: 6500000 };
+        if (recMimeType) opts.mimeType = recMimeType;
+        recMediaRecorder = new MediaRecorder(recStream, opts);
+        recMediaRecorder.ondataavailable = function (ev) {
+          if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
+        };
+        recMediaRecorder.onstop = finalizeRecordingUpload;
+        recMediaActive = true;
+        recStartedAtMs = performance.now();
+        recMediaRecorder.start(200);
+        if (recTickTimer) window.clearInterval(recTickTimer);
+        recTickTimer = window.setInterval(updateRecButtonUI, 250);
+        updateRecButtonUI();
+      } catch (_err) {
+        recMediaActive = false;
+        fetch("/record/cancel", { method: "POST", body: "{}" }).catch(function () {});
+        updateRecButtonUI();
+      }
+    }
+
+    async function finalizeRecordingUpload() {
+      if (recTickTimer) {
+        window.clearInterval(recTickTimer);
+        recTickTimer = 0;
+      }
+      if (recStream) {
+        recStream.getTracks().forEach(function (t) { t.stop(); });
+        recStream = null;
+      }
+      recMediaActive = false;
+      const blob = new Blob(recChunks, { type: recMimeType || "video/webm" });
+      recChunks = [];
+      if (!blob.size) {
+        fetch("/record/cancel", { method: "POST", body: "{}" }).catch(function () {});
+        recSaving = false;
+        updateRecButtonUI();
+        return;
+      }
+      recSaving = true;
+      updateRecButtonUI();
+      try {
+        const resp = await fetch("/record/finish?mime=" + encodeURIComponent(recMimeType || "video/webm"), {
+          method: "POST",
+          headers: { "Content-Type": recMimeType || "video/webm" },
+          body: blob,
+        });
+        if (resp.ok) {
+          const info = await resp.json();
+          openPreviewModal(info);
+        }
+      } catch (_err) {
+        // Ignore network errors; user can try again.
+      } finally {
+        recSaving = false;
+        updateRecButtonUI();
+      }
+    }
+
+    function stopRecordingNow() {
+      if (recCountdownTimer) {
+        window.clearInterval(recCountdownTimer);
+        recCountdownTimer = 0;
+        recCountdownVal = 0;
+        updateRecButtonUI();
+        return;
+      }
+      if (!recMediaActive || !recMediaRecorder) return;
+      try {
+        if (recMediaRecorder.state !== "inactive") recMediaRecorder.stop();
+      } catch (_err) {
+        recMediaActive = false;
+        updateRecButtonUI();
+      }
+    }
+
+    function handleRecordButtonClick() {
+      if (recSaving) return;
+      if (recCountdownTimer || recMediaActive) {
+        stopRecordingNow();
+        return;
+      }
+      if (!recCountdownOn) {
+        beginRecordingNow();
+        return;
+      }
+      recCountdownVal = 3;
+      recCountdownTimer = window.setInterval(function () {
+        recCountdownVal -= 1;
+        if (recCountdownVal <= 0) {
+          window.clearInterval(recCountdownTimer);
+          recCountdownTimer = 0;
+          updateRecButtonUI();
+          beginRecordingNow();
+        } else {
+          updateRecButtonUI();
+        }
+      }, 1000);
+      updateRecButtonUI();
+    }
+
+    function openPreviewModal(info) {
+      if (!info || !info.url) return;
+      currentPreviewFilename = info.filename || "";
+      const mb = ((info.size_bytes || 0) / (1024 * 1024)).toFixed(2);
+      const dur = info.duration_sec != null ? (info.duration_sec + "s") : "";
+      previewMeta.textContent = aspectMode + " MP4 · " + (dur ? dur + " · " : "") + mb + " MB";
+      previewVideo.src = info.url;
+      btnDownloadMp4.href = info.url;
+      btnDownloadMp4.download = info.filename || "chorus_reel.mp4";
+      previewModal.hidden = false;
+      previewVideo.play().catch(function () {});
+    }
+
+    function closePreviewModal() {
+      previewVideo.pause();
+      previewVideo.removeAttribute("src");
+      previewVideo.load();
+      previewModal.hidden = true;
+    }
+
+    async function deleteCurrentTake() {
+      const fname = currentPreviewFilename;
+      closePreviewModal();
+      if (!fname) return;
+      currentPreviewFilename = "";
+      try {
+        await fetch("/record/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: fname }),
+        });
+      } catch (_err) {}
+    }
+
+    optRecMic.addEventListener("click", function () {
+      recIncludeMic = !recIncludeMic;
+      updateRecButtonUI();
+    });
+    optRecCaptions.addEventListener("click", function () {
+      recCaptionsOn = !recCaptionsOn;
+      updateRecButtonUI();
+      renderStageCaption(state);
+    });
+    optRecCountdown.addEventListener("click", function () {
+      recCountdownOn = !recCountdownOn;
+      updateRecButtonUI();
+    });
+    btnRecord.addEventListener("click", handleRecordButtonClick);
+    previewCloseX.addEventListener("click", closePreviewModal);
+    btnClosePreview.addEventListener("click", closePreviewModal);
+    btnDeleteTake.addEventListener("click", deleteCurrentTake);
+    previewModal.addEventListener("click", function (ev) {
+      if (ev.target === previewModal) closePreviewModal();
+    });
+    window.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && !previewModal.hidden) {
+        closePreviewModal();
+      }
+    });
+
+    aspectBtnReels.addEventListener("click", function () { setAspectMode("9:16"); });
+    aspectBtnWide.addEventListener("click", function () { setAspectMode("16:9"); });
+    tabBtnChat.addEventListener("click", function () { setActiveTab("chat"); });
+    tabBtnStage.addEventListener("click", function () { setActiveTab("stage"); });
 
     async function poll() {
       try {
         const response = await fetch("/state", { cache: "no-store" });
         if (response.ok) {
-          state = await response.json();
+          const next = await response.json();
+          if (next.boot_id && lastBootId && next.boot_id !== lastBootId) {
+            slots.forEach(function (slot) { slot.url = ""; slot.serverMotionToken = 0; });
+            fitted = false;
+          }
+          if (next.boot_id) lastBootId = next.boot_id;
+          pollFailures = 0;
+          connPill.classList.remove("offline");
+          connLabel.textContent = "Live";
+          state = next;
           stateAt = performance.now();
           syncModels(state.heads || []);
           syncOrderedMotions(state.heads || []);
@@ -2613,18 +4629,28 @@
           warmCatalog(state);
         }
       } catch (err) {
-        // Keep the last snapshot if the poll misses a beat.
+        pollFailures += 1;
+        if (pollFailures >= 3) {
+          connPill.classList.add("offline");
+          connLabel.textContent = "Reconnecting…";
+        }
       }
       statusEl.textContent = describe(state);
-      statusEl.style.color = state.listening ? "#7fd1ae" : "#b7b3ab";
+      statusEl.style.color = state.listening ? "#7fd1ae" : "#a9b0c0";
       renderNotes(state);
+      renderStageCaption(state);
+      renderChatPanel(state);
+      renderMicBar(state);
       syncUserProps();
       renderWardrobe();
       maybeAutostartCamera();
-      window.setTimeout(poll, 50);
+      window.setTimeout(poll, pollFailures >= 3 ? 250 : 50);
     }
 
     window.addEventListener("resize", resize);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(function () { resize(); }).observe(stageViewport);
+    }
     resize();
     requestAnimationFrame(resize);
     frame();

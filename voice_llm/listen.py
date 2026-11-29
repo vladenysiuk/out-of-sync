@@ -63,11 +63,19 @@ class VadEvent:
 
 @dataclass(frozen=True)
 class UserEvent:
-    """Unified user input from the microphone, the terminal, or a stage gesture."""
+    """Unified user input or control command from mic, terminal, gesture, or web UI."""
 
-    kind: Literal["barge_in", "utterance", "eof"]
+    kind: Literal[
+        "barge_in",
+        "utterance",
+        "eof",
+        "hush",
+        "new_chat",
+        "select_chat",
+        "delete_chat",
+    ]
     text: str = ""
-    source: Literal["mic", "stdin", "gesture"] = "mic"
+    source: Literal["mic", "stdin", "gesture", "web"] = "mic"
     echoed: bool = False
     ready: asyncio.Event | None = field(default=None, compare=False)
 
@@ -573,3 +581,391 @@ class MicListener:
                     if has_speech_words(cleaned_partial):
                         word_emitted = True
                         self._emit(UserEvent("barge_in", text=cleaned_partial))
+
+
+MicMode = Literal["off", "auto"]
+
+
+class MicController:
+    """Runtime microphone controller supporting Off, Auto VAD, Hold-to-Talk, and passive recording taps."""
+
+    def __init__(
+        self,
+        events: asyncio.Queue[UserEvent],
+        loop: asyncio.AbstractEventLoop,
+        *,
+        names: Sequence[str] = (),
+        model: str = DEFAULT_STT_MODEL,
+        quantization: str | None = DEFAULT_STT_QUANTIZATION,
+        vad_threshold: float = DEFAULT_VAD_THRESHOLD,
+        silence_ms: int = DEFAULT_SILENCE_MS,
+        device: str | int | None = None,
+        playback_active: Callable[[], bool] | None = None,
+        mixer: object | None = None,
+        voice_processing: bool = True,
+        transcribe: TranscribeFn | None = None,
+        score_frame: FrameScorer | None = None,
+        probe_start_ms: int = DEFAULT_WORD_PROBE_START_MS,
+        probe_interval_ms: int = DEFAULT_WORD_PROBE_INTERVAL_MS,
+        open_hardware: bool = True,
+    ) -> None:
+        self._events = events
+        self._loop = loop
+        self._names = list(names)
+        self._model = model
+        self._quantization = quantization
+        self._vad_threshold = vad_threshold
+        self._silence_ms = silence_ms
+        self._device = device
+        self._playback_active = playback_active or (lambda: False)
+        self._mixer = mixer
+        self._voice_processing = voice_processing
+        self._custom_transcribe = transcribe is not None
+        self._custom_scorer = score_frame is not None
+        self._transcribe = transcribe or (
+            lambda audio, sr: transcribe_samples(
+                audio, sr, model=self._model, quantization=self._quantization
+            )
+        )
+        self._score_frame = score_frame
+        self._probe_start_ms = max(0, probe_start_ms)
+        self._probe_interval_ms = max(1, probe_interval_ms)
+        self._open_hardware = open_hardware
+
+        self._lock = Lock()
+        self._stream_lock = Lock()
+        self._mode: MicMode = "off"
+        self._ptt_active = False
+        self._passive_capture = False
+        self._warming = False
+        self._warmed = self._custom_transcribe and self._custom_scorer
+        self._error = ""
+        self._audio_tap: Callable[[np.ndarray], None] | None = None
+        self._closed = False
+
+        self._processing: VoiceProcessingStream | None = None
+        self._stream: object | None = None
+        self._cmd_q: queue.Queue[tuple[str, np.ndarray | None]] = queue.Queue()
+        self._worker = threading.Thread(
+            target=self._run_worker,
+            name="chorus-mic-controller",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def snapshot(self) -> dict[str, object]:
+        """Current JSON-serializable microphone state for ``GET /state``."""
+        with self._lock:
+            return {
+                "mode": self._mode,
+                "ptt_active": self._ptt_active,
+                "warming": self._warming,
+                "error": self._error,
+            }
+
+    def set_mode(self, mode: str) -> dict[str, object]:
+        """Switch runtime microphone mode between ``'off'`` and ``'auto'``."""
+        cleaned = mode.strip().lower()
+        if cleaned not in ("off", "auto"):
+            raise ValueError(f"unknown mic mode {mode!r}; expected 'off' or 'auto'")
+        target: MicMode = "auto" if cleaned == "auto" else "off"
+        with self._lock:
+            if self._closed:
+                return self.snapshot()
+            prev = self._mode
+            self._mode = target
+            if target == "off":
+                self._error = ""
+        if prev != target:
+            self._cmd_q.put_nowait(("reset_vad", None))
+        if target == "auto":
+            self._ensure_warm_async()
+        self._sync_hardware()
+        return self.snapshot()
+
+    def set_ptt(self, active: bool) -> dict[str, object]:
+        """Begin or finish Hold-to-Talk capture, bypassing VAD silence cutoffs while held."""
+        want = bool(active)
+        changed = False
+        with self._lock:
+            if self._closed:
+                return self.snapshot()
+            if self._ptt_active != want:
+                self._ptt_active = want
+                changed = True
+        if want:
+            self._ensure_warm_async()
+            self._sync_hardware()
+            with self._lock:
+                still_active = self._ptt_active
+            if changed and still_active:
+                self._cmd_q.put_nowait(("ptt_start", None))
+        else:
+            if changed:
+                self._cmd_q.put_nowait(("ptt_stop", None))
+            self._sync_hardware()
+        return self.snapshot()
+
+    def set_audio_tap(
+        self,
+        tap: Callable[[np.ndarray], None] | None,
+        *,
+        passive_capture: bool = False,
+    ) -> None:
+        """Attach or remove a 16 kHz mono tap (used when recording user mic to MP4)."""
+        with self._lock:
+            self._audio_tap = tap
+            self._passive_capture = bool(passive_capture and tap is not None)
+        self._sync_hardware()
+
+    def feed_samples(self, audio: np.ndarray) -> None:
+        """Inject mono 16 kHz float32 samples directly (for hardware callbacks or tests)."""
+        self._on_samples(audio)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._mode = "off"
+            self._ptt_active = False
+            self._passive_capture = False
+            self._audio_tap = None
+        self._sync_hardware()
+        self._cmd_q.put_nowait(("stop", None))
+        if self._worker.is_alive() and self._worker is not threading.current_thread():
+            self._worker.join(timeout=2.0)
+
+    def _ensure_warm_async(self) -> None:
+        with self._lock:
+            if self._warmed or self._warming or self._closed:
+                return
+            self._warming = True
+
+        def _warm() -> None:
+            err = ""
+            try:
+                if not self._custom_scorer and not self._custom_transcribe:
+                    warmup_listener(self._model, self._quantization)
+                elif not self._custom_scorer:
+                    load_vad_model()
+                elif not self._custom_transcribe:
+                    load_stt_model(self._model, self._quantization)
+            except Exception as exc:
+                err = str(exc)
+            with self._lock:
+                self._warming = False
+                if err:
+                    self._error = err
+                else:
+                    self._warmed = True
+
+        threading.Thread(target=_warm, name="chorus-mic-warmup", daemon=True).start()
+
+    def _sync_hardware(self) -> None:
+        if not self._open_hardware:
+            return
+        with self._stream_lock:
+            with self._lock:
+                want_open = (not self._closed) and (
+                    self._mode == "auto" or self._ptt_active or self._passive_capture
+                )
+            is_open = self._processing is not None or self._stream is not None
+            if want_open and not is_open:
+                try:
+                    self._start_hardware_locked()
+                    with self._lock:
+                        self._error = ""
+                except Exception as exc:
+                    self._stop_hardware_locked()
+                    with self._lock:
+                        self._error = str(exc)
+                        self._mode = "off"
+                        self._ptt_active = False
+            elif not want_open and is_open:
+                self._stop_hardware_locked()
+
+    def _start_hardware_locked(self) -> None:
+        if sys.platform == "darwin" and self._voice_processing:
+            try:
+                proc = VoiceProcessingStream(
+                    self._on_samples,
+                    mixer=self._mixer,  # type: ignore[arg-type]
+                    device=self._device,
+                )
+                proc.start()
+                self._processing = proc
+                return
+            except OSError:
+                # Fall back to standard PortAudio InputStream when VoiceProcessingIO is unavailable.
+                self._processing = None
+
+        import sounddevice as sd
+
+        def callback(indata: np.ndarray, _frames: int, _time: object, _status: object) -> None:
+            self._on_samples(indata[:, 0])
+
+        stream = sd.InputStream(
+            samplerate=MIC_SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=VAD_HOP_SAMPLES,
+            device=self._device,
+            callback=callback,
+        )
+        self._stream = stream
+        stream.start()
+
+    def _stop_hardware_locked(self) -> None:
+        processing = self._processing
+        self._processing = None
+        if processing is not None:
+            processing.close()
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def _emit(self, event: UserEvent) -> None:
+        with self._lock:
+            if self._closed:
+                return
+        try:
+            self._loop.call_soon_threadsafe(self._events.put_nowait, event)
+        except RuntimeError:
+            pass
+
+    def _on_samples(self, audio: np.ndarray) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            tap = self._audio_tap
+            active_for_asr = self._mode == "auto" or self._ptt_active
+        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if samples.size == 0:
+            return
+        copied = samples.copy()
+        if tap is not None:
+            try:
+                tap(copied)
+            except Exception:
+                pass
+        if active_for_asr:
+            self._cmd_q.put_nowait(("audio", copied))
+
+    def _make_segmenter(self) -> VadSegmenter:
+        scorer = self._score_frame or SileroFrameScorer()
+        return VadSegmenter(
+            scorer,
+            threshold=self._vad_threshold,
+            silence_ms=self._silence_ms,
+        )
+
+    def _run_worker(self) -> None:
+        frame_ms = (VAD_HOP_SAMPLES * 1000.0) / MIC_SAMPLE_RATE
+        probe_start_frames = max(1, int(round(self._probe_start_ms / frame_ms)))
+        probe_interval_frames = max(1, int(round(self._probe_interval_ms / frame_ms)))
+        segmenter: VadSegmenter | None = None
+        word_emitted = False
+        next_probe_frame = probe_start_frames
+        ptt_recording = False
+        ptt_buffers: list[np.ndarray] = []
+
+        while True:
+            kind, payload = self._cmd_q.get()
+            if kind == "stop":
+                break
+            if kind == "reset_vad":
+                if segmenter is not None:
+                    segmenter.flush()
+                word_emitted = False
+                next_probe_frame = probe_start_frames
+                continue
+            if kind == "ptt_start":
+                ptt_recording = True
+                ptt_buffers = []
+                if segmenter is not None:
+                    segmenter.flush()
+                word_emitted = False
+                next_probe_frame = probe_start_frames
+                self._emit(UserEvent("barge_in", source="mic"))
+                continue
+            if kind == "ptt_stop":
+                if not ptt_recording:
+                    continue
+                ptt_recording = False
+                captured = (
+                    np.concatenate(ptt_buffers)
+                    if ptt_buffers
+                    else np.zeros(0, dtype=np.float32)
+                )
+                ptt_buffers = []
+                raw_text = (
+                    self._transcribe(captured, MIC_SAMPLE_RATE)
+                    if captured.size > 0
+                    else ""
+                )
+                cleaned = normalize_transcript(raw_text, self._names)
+                self._emit(UserEvent("utterance", text=cleaned, source="mic"))
+                continue
+
+            if kind != "audio" or payload is None:
+                continue
+
+            if ptt_recording:
+                ptt_buffers.append(payload)
+                continue
+
+            with self._lock:
+                auto_mode = self._mode == "auto"
+            if not auto_mode:
+                continue
+
+            if segmenter is None:
+                try:
+                    segmenter = self._make_segmenter()
+                except Exception as exc:
+                    with self._lock:
+                        self._error = str(exc)
+                        self._mode = "off"
+                    continue
+
+            active = False
+            try:
+                active = bool(self._playback_active())
+            except Exception:
+                active = False
+
+            for vad_event in segmenter.feed(payload, playback_active=active):
+                if vad_event.kind == "start":
+                    word_emitted = False
+                    next_probe_frame = probe_start_frames
+                    self._emit(UserEvent("barge_in", source="mic"))
+                elif vad_event.kind == "utterance" and vad_event.audio is not None:
+                    word_emitted = False
+                    next_probe_frame = probe_start_frames
+                    raw_text = self._transcribe(vad_event.audio, MIC_SAMPLE_RATE)
+                    cleaned = normalize_transcript(raw_text, self._names)
+                    self._emit(UserEvent("utterance", text=cleaned, source="mic"))
+
+            if (
+                not self._closed
+                and segmenter.speaking
+                and not word_emitted
+                and segmenter.active_frames >= next_probe_frame
+            ):
+                next_probe_frame = segmenter.active_frames + probe_interval_frames
+                partial_audio = segmenter.captured_audio(
+                    max_seconds=DEFAULT_WORD_PROBE_WINDOW_SEC
+                )
+                if partial_audio is not None:
+                    raw_partial = self._transcribe(partial_audio, MIC_SAMPLE_RATE)
+                    cleaned_partial = normalize_transcript(raw_partial, self._names)
+                    if has_speech_words(cleaned_partial):
+                        word_emitted = True
+                        self._emit(UserEvent("barge_in", text=cleaned_partial, source="mic"))
+

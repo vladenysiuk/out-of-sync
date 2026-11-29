@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
@@ -28,7 +29,8 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock, Timer
-from urllib.parse import urlsplit
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from voice_llm.props import (
     EYEWEAR_NAMES,
@@ -43,6 +45,8 @@ from voice_llm.props import (
     craft_from_arguments,
     move_from_arguments,
 )
+from voice_llm.chats import ChatStore
+from voice_llm.recorder import StageRecorder
 from voice_llm.motions import motion_tool_definitions
 from voice_llm.places import STUDIO_PLACE, canonical_place, place_snapshot, place_tool_definitions
 from voice_llm.props import prop_tool_definitions as build_prop_tools
@@ -71,11 +75,19 @@ _GESTURE_FROM_LABEL = {
     "iloveyou": "i_love_you",
 }
 
-# Official CC0 VRoid Studio beta sample models.
+# VRoid sample models mirrored by madjin/vrm-samples.
+# Beta names are CC0. sample_a/b/c are the official stable samples (pixiv terms, not CC0).
 VRM_CATALOG: dict[str, str] = {
     "vita": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vita.vrm",
     "shibu": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shibu.vrm",
     "shino": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shino.vrm",
+    "victoria": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Victoria_Rubin.vrm",
+    "vivi": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vivi.vrm",
+    "fumiriya": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sakurada_Fumiriya.vrm",
+    "darkness": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Darkness_Shibu.vrm",
+    "sample_a": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_A.vrm",
+    "sample_b": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_B.vrm",
+    "sample_c": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_C.vrm",
 }
 DEFAULT_VRM_ORDER = ("vita", "shibu", "shino")
 
@@ -90,9 +102,11 @@ PROP_MODEL_CATALOG: dict[str, str] = {
 _BUNDLED_PROPS = ("top_hat", "beret")
 
 _MODEL_ROUTE_RE = re.compile(r"^/models/(\d+)\.vrm$")
+_MODEL_UPLOAD_RE = re.compile(r"^/models/(\d+)(?:\.vrm)?(?:/(reset))?$")
 _PROP_MODEL_ROUTE_RE = re.compile(r"^/prop-models/([a-z0-9_]+)\.glb$")
 _MOTION_ROUTE_RE = re.compile(r"^/motions/([A-Za-z0-9_]+)\.vrma$")
 _PLACE_ROUTE_RE = re.compile(r"^/places/([A-Za-z0-9_]+\.(?:jpg|jpeg|png|webp))$", re.IGNORECASE)
+_RECORDING_ROUTE_RE = re.compile(r"^/recordings/(chorus_[A-Za-z0-9_.-]+\.mp4)$")
 _PLACE_TYPES = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -566,11 +580,21 @@ class _MouthEvent:
     end: float
 
 
+@dataclass(frozen=True)
+class _CaptionWord:
+    speaker: str
+    text: str
+    start: float
+    end: float
+
+
 @dataclass
 class _Head:
     name: str
     model: str
+    default_model: str
     props: list[str]
+    model_rev: int = 0
     viseme: str = "rest"
     emotion: str | None = None
     pitch: float | None = None
@@ -599,8 +623,12 @@ class FaceStage:
         root: Path | None = None,
         vrm_dir: Path | None = None,
         prop_dir: Path | None = None,
+        chat_dir: Path | None = None,
+        recordings_dir: Path | None = None,
         camera: bool = False,
         show_notes: bool = True,
+        port: int = 0,
+        persist_custom_vrm: bool = False,
     ) -> None:
         wardrobe = props or {}
         for worn in wardrobe.values():
@@ -626,14 +654,24 @@ class FaceStage:
         self._root = root
         self._vrm_dir = vrm_dir
         self._prop_dir = prop_dir
-        self._heads = [
-            _Head(
-                name=name,
-                model=roster_models[index % len(roster_models)],
-                props=list(wardrobe.get(name, ())),
+        restore_custom = models is None and (persist_custom_vrm or vrm_dir is not None)
+        custom_folder = _vrm_cache_dir(vrm_dir) if restore_custom else None
+        self._heads = []
+        for index, name in enumerate(names):
+            default_spec = roster_models[index % len(roster_models)]
+            active_spec = default_spec
+            if custom_folder is not None:
+                saved = custom_folder / f"custom_{index}.vrm"
+                if saved.is_file():
+                    active_spec = str(saved)
+            self._heads.append(
+                _Head(
+                    name=name,
+                    model=active_spec,
+                    default_model=default_spec,
+                    props=list(wardrobe.get(name, ())),
+                )
             )
-            for index, name in enumerate(names)
-        ]
         self._lock = Lock()
         self._motion_seq = 0
         self._timers: list[Timer] = []
@@ -643,13 +681,82 @@ class FaceStage:
         self._show_notes = bool(show_notes)
         self._place = STUDIO_PLACE
         self._notes: deque[tuple[str, str, str, float]] = deque(maxlen=6)
+        self._captions: list[_CaptionWord] = []
         self._user_text: str | None = None
+        self._chats = ChatStore(chat_dir)
+        self._bound_chunks: list[tuple[str, str]] | None = None
+        self._bound_chat_id: str = ""
+        self._mic_controller: Any = None
+        self._fallback_mic_mode: str = "off"
+        self._fallback_ptt_active: bool = False
+        self._recorder = StageRecorder(recordings_dir)
+        self._port = max(0, int(port))
+        self._boot_id = uuid.uuid4().hex
+        self._client_seen = threading.Event()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.on_gesture: Callable[[str], None] | None = None
+        self.on_chat: Callable[[str, str], None] | None = None
+
+    @property
+    def recorder(self) -> StageRecorder:
+        return self._recorder
+
+    def bind_mixer(self, mixer: Any) -> None:
+        """Attach ``VoiceMixer`` so recorded MP4 clips include stereo Chorus audio."""
+        self._recorder.bind(mixer=mixer)
+
+    def bind_mic(self, controller: Any) -> None:
+        """Attach a runtime ``MicController`` for browser mic & Hold-to-Talk controls."""
+        with self._lock:
+            self._mic_controller = controller
+        self._recorder.bind(mic=controller)
+
+    def _mic_snapshot(self) -> dict[str, object]:
+        with self._lock:
+            ctrl = self._mic_controller
+            mode = self._fallback_mic_mode
+            ptt = self._fallback_ptt_active
+        if ctrl is not None:
+            return ctrl.snapshot()
+        return {
+            "mode": mode,
+            "ptt_active": ptt,
+            "warming": False,
+            "error": "",
+        }
+
+    @property
+    def chats(self) -> ChatStore:
+        return self._chats
+
+    def bind_chunks(self, chunks: list[tuple[str, str]]) -> None:
+        """Mirror a live ``chunks`` transcript list into the active chat."""
+        with self._lock:
+            self._bound_chunks = chunks
+            self._bound_chat_id = self._chats.active_id
+        if chunks:
+            self._chats.sync(chunks)
+
+    def install_active_chat(self, chunks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Replace ``chunks`` in-place with the currently selected chat's history."""
+        loaded = self._chats.active_chunks()
+        with self._lock:
+            chunks[:] = loaded
+            self._bound_chunks = chunks
+            self._bound_chat_id = self._chats.active_id
+        return loaded
+
+    def _sync_bound_chunks(self) -> None:
+        with self._lock:
+            bound = self._bound_chunks
+            bound_id = self._bound_chat_id
+        if bound is not None and bound_id and bound_id == self._chats.active_id:
+            self._chats.sync(list(bound))
 
     def snapshot(self) -> dict:
         """JSON-ready heads, VRM routes, 3D sockets, and prop names."""
+        self._sync_bound_chunks()
         sockets = self.sockets.as_dict()
         now = time.monotonic()
         with self._lock:
@@ -672,11 +779,17 @@ class FaceStage:
                     }
                     for event in timeline[:48]
                 ]
+                model_url = (
+                    f"/models/{index}.vrm"
+                    if head.model_rev == 0
+                    else f"/models/{index}.vrm?v={head.model_rev}"
+                )
                 heads.append(
                     {
                         "name": head.name,
-                        "model": f"/models/{index}.vrm",
+                        "model": model_url,
                         "model_id": head.model,
+                        "custom_model": head.model != head.default_model,
                         "viseme": active.viseme if active is not None else head.viseme,
                         "emotion": active.emotion if active is not None else head.emotion,
                         "pitch": active.pitch if active is not None else head.pitch,
@@ -704,6 +817,7 @@ class FaceStage:
             custom_props = {name: spec.as_dict() for name, spec in self._custom.items()}
             storage = list(self._storage)
             place_id = self._place
+            captions = self._caption_payload_locked(now)
             notes = (
                 [
                     {"sender": sender, "target": target, "text": text}
@@ -714,6 +828,7 @@ class FaceStage:
                 else []
             )
         return {
+            "boot_id": self._boot_id,
             "heads": heads,
             "now": time.time(),
             "listening": listening,
@@ -729,6 +844,12 @@ class FaceStage:
             "storage": storage,
             "place": place_snapshot(place_id),
             "places": place_catalog(),
+            "chat_id": self._chats.active_id,
+            "chats": self._chats.list_chats(),
+            "messages": self._chats.formatted_messages(),
+            "captions": captions,
+            "mic": self._mic_snapshot(),
+            "recorder": self._recorder.snapshot(),
         }
 
     def set_listening(self, active: bool, *, user_text: str | None = None) -> None:
@@ -755,6 +876,7 @@ class FaceStage:
 
     def reset_head(self, name: str) -> None:
         """Cancel pending mouth cues on ``name`` alone and return that head to rest."""
+        now = time.monotonic()
         with self._lock:
             head = self._head(name)
             if head is None:
@@ -764,9 +886,11 @@ class FaceStage:
             head.pitch = None
             head.singing = False
             head.timeline = []
+            self._drop_captions_locked(name, now)
 
     def reset_heads(self) -> None:
         """Cancel pending mouth cues and immediately return all heads to rest."""
+        now = time.monotonic()
         with self._lock:
             timers = self._timers
             self._timers = []
@@ -776,6 +900,7 @@ class FaceStage:
                 head.pitch = None
                 head.singing = False
                 head.timeline = []
+            self._drop_captions_locked(None, now)
         for timer in timers:
             timer.cancel()
 
@@ -785,6 +910,7 @@ class FaceStage:
         if clean in ("/", "/index.html"):
             return 200, "text/html; charset=utf-8", _page_bytes()
         if clean == "/state":
+            self._client_seen.set()
             body = json.dumps(self.snapshot()).encode()
             return 200, "application/json", body
         match = _MODEL_ROUTE_RE.match(clean)
@@ -823,15 +949,51 @@ class FaceStage:
                 return 404, "text/plain; charset=utf-8", b"place not found"
             kind = _PLACE_TYPES.get(Path(filename).suffix.lower(), "application/octet-stream")
             return 200, kind, data
+        rec_match = _RECORDING_ROUTE_RE.match(clean)
+        if rec_match is not None:
+            try:
+                data = self._recorder.read_recording(rec_match.group(1))
+            except FileNotFoundError:
+                return 404, "text/plain; charset=utf-8", b"recording not found"
+            return 200, "video/mp4", data
         return 404, "text/plain; charset=utf-8", b"not found"
 
-    def handle_post(self, path: str, body: bytes) -> tuple[int, str, bytes]:
-        """Change wardrobe props, or accept one confirmed hand gesture."""
-        clean = urlsplit(path).path
+    def handle_post(self, path: str, body: bytes, content_type: str = "") -> tuple[int, str, bytes]:
+        """Change wardrobe props, manage chats, record takes, or accept one confirmed hand gesture."""
+        parsed_url = urlsplit(path)
+        clean = parsed_url.path
         if clean == "/gesture":
             return self._handle_gesture(body)
         if clean == "/place":
             return self._handle_place(body)
+        if clean == "/chat":
+            return self._handle_chat_send(body)
+        if clean == "/chat/hush":
+            return self._handle_chat_hush()
+        if clean == "/chat/new":
+            return self._handle_chat_new()
+        if clean == "/chat/select":
+            return self._handle_chat_select(body)
+        if clean == "/chat/delete":
+            return self._handle_chat_delete(body)
+        if clean == "/mic":
+            return self._handle_mic_mode(body)
+        if clean == "/mic/ptt":
+            return self._handle_mic_ptt(body)
+        if clean == "/record/start":
+            return self._handle_record_start(body)
+        if clean == "/record/cancel":
+            self._recorder.cancel()
+            return 200, "application/json", json.dumps(self.snapshot()).encode()
+        if clean == "/record/finish":
+            qs = parse_qs(parsed_url.query)
+            mime = (qs.get("mime") or [content_type or "video/webm"])[0]
+            return self._handle_record_finish(body, mime)
+        if clean == "/record/delete":
+            return self._handle_record_delete(body)
+        model_upload = _MODEL_UPLOAD_RE.match(clean)
+        if model_upload is not None:
+            return self._handle_model_upload(int(model_upload.group(1)), model_upload.group(2) == "reset", body)
         if clean != "/props":
             return 404, "text/plain; charset=utf-8", b"not found"
         try:
@@ -892,6 +1054,224 @@ class FaceStage:
         if callback is not None:
             callback(token)
         return 200, "application/json", json.dumps({"gesture": gesture, "text": token}).encode()
+
+    def _clear_dialogue_overlay(self) -> None:
+        """Clear transient notes and speech indicators while keeping all props and backdrops."""
+        self.reset_heads()
+        with self._lock:
+            self._listening = False
+            self._huddling = False
+            self._notes.clear()
+            self._user_text = None
+
+    def _handle_chat_send(self, body: bytes) -> tuple[int, str, bytes]:
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict):
+            return 400, "application/json", json.dumps({"error": "chat body must be an object"}).encode()
+        raw_text = payload.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return 400, "application/json", json.dumps({"error": "text must be a non-empty string"}).encode()
+        cleaned = " ".join(raw_text.split())
+        self.set_listening(False, user_text=cleaned)
+        callback = self.on_chat
+        if callback is not None:
+            callback("utterance", cleaned)
+        else:
+            self._chats.append("You", cleaned)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_chat_hush(self) -> tuple[int, str, bytes]:
+        self.reset_heads()
+        with self._lock:
+            self._listening = False
+            self._huddling = False
+        callback = self.on_chat
+        if callback is not None:
+            callback("hush", "")
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_chat_new(self) -> tuple[int, str, bytes]:
+        self._sync_bound_chunks()
+        with self._lock:
+            self._bound_chat_id = ""
+        rec = self._chats.new_chat()
+        self._clear_dialogue_overlay()
+        callback = self.on_chat
+        if callback is not None:
+            callback("new_chat", rec.id)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_chat_select(self, body: bytes) -> tuple[int, str, bytes]:
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict):
+            return 400, "application/json", json.dumps({"error": "select body must be an object"}).encode()
+        chat_id = payload.get("chat_id")
+        if not isinstance(chat_id, str) or not chat_id.strip():
+            return 400, "application/json", json.dumps({"error": "chat_id must be a string"}).encode()
+        self._sync_bound_chunks()
+        with self._lock:
+            self._bound_chat_id = ""
+        try:
+            rec = self._chats.select_chat(chat_id)
+        except ValueError as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}).encode()
+        self._clear_dialogue_overlay()
+        callback = self.on_chat
+        if callback is not None:
+            callback("select_chat", rec.id)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_chat_delete(self, body: bytes) -> tuple[int, str, bytes]:
+        payload: dict = {}
+        if body.strip():
+            try:
+                parsed = json.loads(body.decode())
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+            if not isinstance(parsed, dict):
+                return 400, "application/json", json.dumps({"error": "delete body must be an object"}).encode()
+            payload = parsed
+        chat_id = payload.get("chat_id")
+        if chat_id is not None and not isinstance(chat_id, str):
+            return 400, "application/json", json.dumps({"error": "chat_id must be a string"}).encode()
+        self._sync_bound_chunks()
+        was_active = chat_id is None or chat_id.strip() == self._chats.active_id
+        if was_active:
+            with self._lock:
+                self._bound_chat_id = ""
+        try:
+            rec = self._chats.delete_chat(chat_id)
+        except ValueError as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}).encode()
+        if was_active:
+            self._clear_dialogue_overlay()
+            callback = self.on_chat
+            if callback is not None:
+                callback("delete_chat", rec.id)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_mic_mode(self, body: bytes) -> tuple[int, str, bytes]:
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict):
+            return 400, "application/json", json.dumps({"error": "mic body must be an object"}).encode()
+        mode = payload.get("mode")
+        if not isinstance(mode, str) or mode.strip().lower() not in ("off", "auto"):
+            return 400, "application/json", json.dumps({"error": "mode must be 'off' or 'auto'"}).encode()
+        cleaned = mode.strip().lower()
+        with self._lock:
+            ctrl = self._mic_controller
+        if ctrl is not None:
+            ctrl.set_mode(cleaned)
+        else:
+            with self._lock:
+                self._fallback_mic_mode = cleaned
+        if cleaned == "off":
+            with self._lock:
+                if not self._fallback_ptt_active and (ctrl is None or not ctrl.snapshot().get("ptt_active")):
+                    self._listening = False
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_mic_ptt(self, body: bytes) -> tuple[int, str, bytes]:
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict) or not isinstance(payload.get("active"), bool):
+            return 400, "application/json", json.dumps({"error": "active must be a boolean"}).encode()
+        active = bool(payload["active"])
+        with self._lock:
+            ctrl = self._mic_controller
+        if ctrl is not None:
+            snap = ctrl.set_ptt(active)
+            is_active = bool(snap.get("ptt_active"))
+        else:
+            with self._lock:
+                self._fallback_ptt_active = active
+            is_active = active
+        if is_active:
+            self.set_listening(True)
+        elif not active:
+            self.set_listening(False)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_model_upload(
+        self,
+        index: int,
+        is_reset: bool,
+        body: bytes,
+    ) -> tuple[int, str, bytes]:
+        with self._lock:
+            if not (0 <= index < len(self._heads)):
+                return 404, "application/json", json.dumps({"error": "singer index out of range"}).encode()
+        folder = _vrm_cache_dir(self._vrm_dir)
+        target = folder / f"custom_{index}.vrm"
+        if is_reset:
+            target.unlink(missing_ok=True)
+            with self._lock:
+                head = self._heads[index]
+                head.model = head.default_model
+                head.model_rev += 1
+            return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+        if len(body) < 12 or body[:4] != b"glTF":
+            return 400, "application/json", json.dumps({"error": "invalid VRM/GLB binary header"}).encode()
+        tmp = folder / f".custom_{index}.{threading.get_ident()}.part"
+        try:
+            tmp.write_bytes(body)
+            tmp.replace(target)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        with self._lock:
+            head = self._heads[index]
+            head.model = str(target)
+            head.model_rev += 1
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_record_start(self, body: bytes) -> tuple[int, str, bytes]:
+        payload: dict = {}
+        if body.strip():
+            try:
+                parsed = json.loads(body.decode())
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+            if not isinstance(parsed, dict):
+                return 400, "application/json", json.dumps({"error": "record start body must be an object"}).encode()
+            payload = parsed
+        include_mic = bool(payload.get("include_mic", False))
+        self._recorder.start(include_mic=include_mic)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_record_finish(self, body: bytes, mime_type: str) -> tuple[int, str, bytes]:
+        try:
+            info = self._recorder.finish(body, mime_type=mime_type)
+        except ValueError as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}).encode()
+        except RuntimeError as exc:
+            return 500, "application/json", json.dumps({"error": str(exc)}).encode()
+        return 200, "application/json", json.dumps(info).encode()
+
+    def _handle_record_delete(self, body: bytes) -> tuple[int, str, bytes]:
+        try:
+            payload = json.loads(body.decode() or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+        if not isinstance(payload, dict) or not isinstance(payload.get("filename"), str):
+            return 400, "application/json", json.dumps({"error": "filename must be a string"}).encode()
+        try:
+            deleted = self._recorder.delete_recording(payload["filename"])
+        except ValueError as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}).encode()
+        return 200, "application/json", json.dumps({"deleted": deleted}).encode()
 
     def set_prop(
         self,
@@ -1142,9 +1522,57 @@ class FaceStage:
             timeline.sort(key=lambda event: event.start)
             head.timeline = timeline
 
-    def start(self, *, open_browser: bool = True) -> str:
-        """Listen on ``127.0.0.1`` and return the page URL."""
+    def schedule_words(
+        self,
+        name: str,
+        words: Sequence[tuple[str, float]],
+        *,
+        delay: float,
+        duration: float,
+    ) -> None:
+        """Queue caption tokens so they appear when ``name`` is heard.
+
+        ``words`` is ``(token, onset_seconds)`` on the clip clock. ``delay`` is
+        seconds from now until that clip reaches the speakers, matching mouth cues.
+        """
+        if duration <= 0.0:
+            return
+        tokens: list[tuple[str, float]] = []
+        for text, onset in words:
+            token = " ".join(str(text).split())
+            if not token or token == "_" or not any(ch.isalnum() for ch in token):
+                continue
+            tokens.append((token, max(0.0, float(onset))))
+        if not tokens:
+            return
+        base = time.monotonic() + float(delay)
+        clip_end = max(float(duration), tokens[-1][1] + 0.05)
+        scheduled: list[_CaptionWord] = []
+        for index, (token, onset) in enumerate(tokens):
+            if index + 1 < len(tokens):
+                end_at = max(onset + 0.05, min(clip_end, tokens[index + 1][1]))
+            else:
+                end_at = max(onset + 0.05, clip_end)
+            scheduled.append(_CaptionWord(name, token, base + onset, base + end_at))
+        now = time.monotonic()
+        with self._lock:
+            if self._closed:
+                return
+            kept = [word for word in self._captions if word.end >= now - 2.8]
+            kept.extend(scheduled)
+            kept.sort(key=lambda word: (word.start, word.speaker))
+            self._captions = kept[-320:]
+
+    def start(self, *, open_browser: bool = True, reuse_wait_sec: float = 0.45) -> str:
+        """Listen on ``127.0.0.1`` and return the page URL.
+
+        When ``open_browser`` is true and a fixed port is bound, waits briefly
+        to see whether an already-open browser tab polls ``/state`` before
+        opening a new tab.
+        """
         if self._server is None:
+            self._boot_id = uuid.uuid4().hex
+            self._client_seen.clear()
             stage = self
 
             class Handler(BaseHTTPRequestHandler):
@@ -1155,9 +1583,30 @@ class FaceStage:
                         if content_type == "model/gltf-binary" and status == 200
                         else "no-store"
                     )
+                    range_hdr = self.headers.get("Range")
                     try:
+                        if status == 200 and content_type == "video/mp4" and range_hdr and range_hdr.startswith("bytes="):
+                            total = len(body)
+                            spec = range_hdr[6:].split(",", 1)[0].strip()
+                            start_s, _, end_s = spec.partition("-")
+                            start_idx = int(start_s) if start_s else 0
+                            end_idx = int(end_s) if end_s else (total - 1)
+                            start_idx = max(0, min(start_idx, max(0, total - 1)))
+                            end_idx = max(start_idx, min(end_idx, max(0, total - 1)))
+                            chunk = body[start_idx : end_idx + 1] if total > 0 else b""
+                            self.send_response(206)
+                            self.send_header("Content-Type", content_type)
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Range", f"bytes {start_idx}-{end_idx}/{total}")
+                            self.send_header("Content-Length", str(len(chunk)))
+                            self.end_headers()
+                            _write_http_body(self.wfile, chunk)
+                            return
+
                         self.send_response(status)
                         self.send_header("Content-Type", content_type)
+                        if content_type == "video/mp4":
+                            self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Cache-Control", cache)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
@@ -1176,7 +1625,8 @@ class FaceStage:
                 def do_POST(self) -> None:
                     length = int(self.headers.get("Content-Length", "0") or "0")
                     body = self.rfile.read(length) if length > 0 else b""
-                    status, content_type, payload = stage.handle_post(self.path, body)
+                    ctype = self.headers.get("Content-Type", "")
+                    status, content_type, payload = stage.handle_post(self.path, body, content_type=ctype)
                     try:
                         self.send_response(status)
                         self.send_header("Content-Type", content_type)
@@ -1200,6 +1650,7 @@ class FaceStage:
 
             class QuietHTTPServer(ThreadingHTTPServer):
                 daemon_threads = True
+                allow_reuse_address = True
 
                 def handle_error(self, request: object, client_address: object) -> None:
                     exc = sys.exc_info()[1]
@@ -1207,7 +1658,15 @@ class FaceStage:
                         return
                     super().handle_error(request, client_address)
 
-            self._server = QuietHTTPServer(("127.0.0.1", 0), Handler)
+            server: QuietHTTPServer | None = None
+            if self._port > 0:
+                try:
+                    server = QuietHTTPServer(("127.0.0.1", self._port), Handler)
+                except OSError:
+                    server = None
+            if server is None:
+                server = QuietHTTPServer(("127.0.0.1", 0), Handler)
+            self._server = server
             self._thread = threading.Thread(
                 target=self._server.serve_forever,
                 name="face-stage",
@@ -1216,10 +1675,15 @@ class FaceStage:
             self._thread.start()
         url = self.url
         if open_browser:
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
+            should_open = True
+            if self._port > 0 and reuse_wait_sec > 0:
+                if self._client_seen.wait(timeout=reuse_wait_sec):
+                    should_open = False
+            if should_open:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
         return url
 
     @property
@@ -1230,6 +1694,7 @@ class FaceStage:
         return f"http://{host}:{port}/"
 
     def close(self) -> None:
+        self._recorder.cancel()
         with self._lock:
             self._closed = True
             timers = self._timers
@@ -1245,6 +1710,36 @@ class FaceStage:
         self._thread = None
         if thread is not None:
             thread.join(timeout=2)
+
+    def _caption_payload_locked(self, now: float) -> list[dict[str, object]]:
+        kept: list[_CaptionWord] = []
+        payload: list[dict[str, object]] = []
+        for word in self._captions:
+            if word.end < now - 2.8:
+                continue
+            kept.append(word)
+            if word.start <= now + 8.0:
+                payload.append(
+                    {
+                        "speaker": word.speaker,
+                        "text": word.text,
+                        "t": round(word.start - now, 4),
+                        "duration": round(max(0.05, word.end - word.start), 4),
+                    }
+                )
+        self._captions = kept
+        return payload
+
+    def _drop_captions_locked(self, name: str | None, now: float) -> None:
+        """End or discard caption words for ``name`` (or every singer when ``name`` is None)."""
+        kept: list[_CaptionWord] = []
+        for word in self._captions:
+            if name is not None and word.speaker != name:
+                kept.append(word)
+                continue
+            if word.end <= now:
+                kept.append(word)
+        self._captions = kept
 
     def _head(self, name: str) -> _Head | None:
         for head in self._heads:

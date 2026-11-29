@@ -127,11 +127,16 @@ class VisemeSpan:
 
 @dataclass(frozen=True)
 class MouthPlan:
-    """Phoneme spans that should move a mouth while one wav plays."""
+    """Phoneme spans that should move a mouth while one wav plays.
+
+    ``words`` are ``(token, onset_seconds)`` on the same clip clock as ``spans``,
+    used to reveal captions in step with the audio.
+    """
 
     emotion: str | None
     pitch: float | None
     spans: tuple[VisemeSpan, ...]
+    words: tuple[tuple[str, float], ...] = ()
 
 
 _MIN_VISEME_SECONDS = 0.03
@@ -2162,6 +2167,7 @@ class VoiceMixer:
         self._stream: object | None = None
         self._open_stream = open_stream
         self._external_output = False
+        self._audio_tap: Callable[[np.ndarray, int], None] | None = None
         self._external_latency: float | None = None
         self._last_audio_at = 0.0
         self._frame_clock: int = 0
@@ -2496,6 +2502,11 @@ class VoiceMixer:
         for event in completed:
             event.set()
 
+    def set_audio_tap(self, tap: Callable[[np.ndarray, int], None] | None) -> None:
+        """Attach or clear a thread-safe stereo ``(block, sample_rate)`` tap for recording."""
+        with self._lock:
+            self._audio_tap = tap
+
     def mix_block(self, frames: int) -> np.ndarray:
         """Pull ``frames`` stereo samples across all active channels without gaps."""
         out = np.zeros((frames, 2), dtype=np.float32)
@@ -2547,6 +2558,15 @@ class VoiceMixer:
             np.tanh(out * 0.85, out=out)
         else:
             np.clip(out, -1.0, 1.0, out=out)
+
+        with self._lock:
+            tap = self._audio_tap
+            sr = int(self.sample_rate)
+        if tap is not None and frames > 0:
+            try:
+                tap(out.copy(), sr)
+            except Exception:
+                pass
 
         for event in completed:
             event.set()

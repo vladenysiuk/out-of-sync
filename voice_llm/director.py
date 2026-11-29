@@ -993,7 +993,7 @@ class _DirectedCoordinator:
                     )
                     dur = wav_seconds(wav)
                     meta = build_clip_meta(item.take, dur, spans, note_token=item.note_token)
-                    cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans))
+                    cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans), meta.word_starts)
                     await beat.clip_q.put(
                         _ReadyClip(
                             wav=wav,
@@ -1105,7 +1105,7 @@ class _DirectedCoordinator:
                     meta = build_clip_meta(item.take, dur, spans, note_token=item.note_token)
                     victim_metas.append(meta)
                     rendered_dur += dur
-                    cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans))
+                    cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans), meta.word_starts)
                     await beat.victim_q.put(
                         _ReadyClip(
                             wav=wav,
@@ -1218,7 +1218,7 @@ class _DirectedCoordinator:
                             )
                             dur = wav_seconds(wav)
                             meta = build_clip_meta(item.take, dur, spans, note_token=item.note_token)
-                            cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans))
+                            cue = MouthPlan(item.emotion, item.take.pitch, tuple(spans), meta.word_starts)
                             await beat.jumper_q.put(
                                 _ReadyClip(
                                     wav=wav,
@@ -1337,7 +1337,7 @@ class _DirectedCoordinator:
                     bar_token_strs.append(tok)
                     dur = wav_seconds(wav)
                     meta = build_clip_meta(take, dur, spans, note_token=tok, bar=bar_idx)
-                    cue = MouthPlan(emotion, take.pitch, tuple(spans))
+                    cue = MouthPlan(emotion, take.pitch, tuple(spans), meta.word_starts)
                     await out_q.put(
                         _ReadyClip(
                             wav=wav,
