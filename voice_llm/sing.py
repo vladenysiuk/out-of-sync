@@ -73,7 +73,7 @@ Clip = TypeVar("Clip")
 
 _SPEECH_SYNTH_CONFIG = SynthesisConfig(length_scale=0.85, noise_scale=0.60, noise_w_scale=0.65)
 _RAP_SYNTH_CONFIG = SynthesisConfig(length_scale=0.78, noise_scale=0.55, noise_w_scale=0.60)
-_SING_SYNTH_CONFIG = SynthesisConfig(length_scale=1.0, noise_scale=0.55, noise_w_scale=0.50)
+_SING_SYNTH_CONFIG = SynthesisConfig(length_scale=1.08, noise_scale=0.42, noise_w_scale=0.38)
 _UNSTRESSED_SING_WORDS = frozenset(
     {"a", "an", "the", "to", "of", "in", "on", "at", "for", "and", "or", "by", "as"}
 )
@@ -965,20 +965,45 @@ def _raw_sing_tts(text: str, voice: str) -> tuple[np.ndarray, int, list[tuple[st
     return raw, sr, _alignment_pairs(raw_aligns)
 
 
-def _flatten_pitch_contour(
+def _band_envelopes(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    lo_hz: float = 2600.0,
+    hi_hz: float = 3200.0,
+    win_sec: float = 0.007,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return smooth RMS envelopes ``(env_lo, env_hi)`` separating voiced formants from sibilance."""
+    n = audio.size
+    if n < 32:
+        zeros = np.zeros(n, dtype=np.float32)
+        return zeros, zeros
+    nyq = 0.5 * sample_rate
+    sos_lo = signal.butter(2, min(lo_hz, 0.45 * sample_rate) / nyq, btype="low", output="sos")
+    sos_hi = signal.butter(2, min(hi_hz, 0.47 * sample_rate) / nyq, btype="high", output="sos")
+    lo_sig = signal.sosfiltfilt(sos_lo, audio).astype(np.float32)
+    hi_sig = signal.sosfiltfilt(sos_hi, audio).astype(np.float32)
+    win = max(16, int(win_sec * sample_rate))
+    kern = np.full(win, 1.0 / win, dtype=np.float32)
+    env_lo = np.sqrt(np.convolve(lo_sig * lo_sig, kern, mode="same") + 1e-12).astype(np.float32)
+    env_hi = np.sqrt(np.convolve(hi_sig * hi_sig, kern, mode="same") + 1e-12).astype(np.float32)
+    return env_lo, env_hi
+
+
+def _flatten_pitch_contour_with_gate(
     audio: np.ndarray,
     sample_rate: int,
     base_f0: float,
-) -> tuple[np.ndarray, float]:
-    """Flatten spoken intra-word pitch glides onto steady ``ref_f0`` at 1.0x duration."""
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Flatten spoken intra-word pitch glides onto steady ``ref_f0`` and return ``voiced_gate``."""
     n = audio.size
     if n < 128:
-        return audio, base_f0
+        return audio, base_f0, np.zeros(n, dtype=np.float32)
 
     marks, is_voiced, local_f0, _med_f0 = _pitch_marks(audio, sample_rate, base_f0)
     voiced_idx = np.flatnonzero(is_voiced)
     if marks.size < 3 or voiced_idx.size < 3:
-        return audio, base_f0
+        return audio, base_f0, np.zeros(n, dtype=np.float32)
 
     v_f0 = local_f0[voiced_idx]
     upper_q = float(np.percentile(v_f0, 75))
@@ -989,7 +1014,7 @@ def _flatten_pitch_contour(
     psola = np.zeros(n, dtype=np.float32)
     weight_sum = np.zeros(n, dtype=np.float32)
     first_voiced_pos = float(marks[int(voiced_idx[0])])
-    scoop_samples = 0.036 * sample_rate
+    scoop_samples = 0.028 * sample_rate
     default_p = max(20, int(round(sample_rate / ref_f0)))
 
     out_pos = float(marks[0])
@@ -1007,8 +1032,8 @@ def _flatten_pitch_contour(
             if out_pos >= first_voiced_pos and scoop_samples > 1.0:
                 prog = (out_pos - first_voiced_pos) / scoop_samples
                 if prog < 1.0:
-                    scoop_cents = -30.0 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            micro = (float(local_f0[k]) / max(ref_f0, 50.0)) ** 0.04
+                    scoop_cents = -18.0 * 0.5 * (1.0 + math.cos(math.pi * prog))
+            micro = (float(local_f0[k]) / max(ref_f0, 50.0)) ** 0.03
             inst_hz = ref_f0 * (2.0 ** (scoop_cents / 1200.0)) * micro
             p_syn = max(20, int(round(sample_rate / inst_hz)))
         else:
@@ -1029,13 +1054,16 @@ def _flatten_pitch_contour(
     mask = weight_sum > 1e-3
     psola[mask] /= np.maximum(weight_sum[mask], 0.35)
 
-    # Preserve crisp neural transients/fricatives in unvoiced regions while using flattened pitch in voiced regions.
+    # Preserve crisp neural transients/fricatives in unvoiced or sibilant-dominated frames.
     voiced_gate = np.zeros(n, dtype=np.float32)
     for idx_m in voiced_idx:
         c = int(marks[int(idx_m)])
         lo_g = max(0, int(marks[int(idx_m) - 1]) if idx_m > 0 else c - default_p)
         hi_g = min(n, int(marks[int(idx_m) + 1]) if idx_m + 1 < marks.size else c + default_p)
         voiced_gate[lo_g:hi_g] = 1.0
+
+    env_lo, env_hi = _band_envelopes(audio, sample_rate)
+    voiced_gate[env_hi > env_lo * 0.55] = 0.0
 
     smooth_len = max(16, int(0.010 * sample_rate))
     kern = np.hanning(smooth_len).astype(np.float32)
@@ -1044,6 +1072,16 @@ def _flatten_pitch_contour(
         voiced_gate = np.convolve(voiced_gate, kern / kern_sum, mode="same").astype(np.float32)
     voiced_gate = np.clip(voiced_gate, 0.0, 1.0)
     blended = (voiced_gate * psola + (1.0 - voiced_gate) * audio).astype(np.float32)
+    return blended, ref_f0, voiced_gate
+
+
+def _flatten_pitch_contour(
+    audio: np.ndarray,
+    sample_rate: int,
+    base_f0: float,
+) -> tuple[np.ndarray, float]:
+    """Flatten spoken intra-word pitch glides onto steady ``ref_f0`` at 1.0x duration."""
+    blended, ref_f0, _gate = _flatten_pitch_contour_with_gate(audio, sample_rate, base_f0)
     return blended, ref_f0
 
 
@@ -1173,25 +1211,94 @@ def _refine_vowel_core(
     hi: int,
     sample_rate: int,
 ) -> tuple[int, int]:
-    """Trim quiet stop-closure tails off ``audio[lo:hi]`` so only the active vowel sustains."""
+    """Trim quiet closures and sibilant/aspirated edges off ``audio[lo:hi]`` so only pure vowel sustains."""
     if hi - lo < int(0.024 * sample_rate):
         return lo, hi
-    win = max(16, int(0.007 * sample_rate))
     seg = audio[lo:hi]
-    env = np.sqrt(
-        np.convolve(seg * seg, np.full(win, 1.0 / win, dtype=np.float32), mode="same")
-    )
-    peak = float(np.max(env))
-    if peak < 1e-5:
+    min_core = int(0.020 * sample_rate)
+    env_lo, env_hi = _band_envelopes(seg, sample_rate, lo_hz=2600.0, hi_hz=3200.0, win_sec=0.007)
+    peak_lo = float(np.max(env_lo))
+    if peak_lo < 1e-5:
         return lo, hi
-    active = np.flatnonzero(env >= peak * 0.34)
-    if active.size < int(0.020 * sample_rate):
+
+    pure = (env_lo >= peak_lo * 0.34) & (env_hi <= env_lo * 0.42)
+    if np.any(pure):
+        padded = np.concatenate(([False], pure, [False]))
+        edges = np.flatnonzero(padded[1:] != padded[:-1])
+        starts = edges[0::2]
+        ends = edges[1::2]
+        lengths = ends - starts
+        best_idx = int(np.argmax(lengths))
+        best_a = int(starts[best_idx])
+        best_b = int(ends[best_idx])
+        if best_b - best_a >= min_core:
+            if best_a > 0 and env_hi[best_a - 1] > env_lo[best_a - 1] * 0.42:
+                best_a += min(int(0.003 * sample_rate), (best_b - best_a - min_core) // 2)
+            if best_b < seg.size and env_hi[best_b] > env_lo[best_b] * 0.42:
+                best_b -= min(int(0.004 * sample_rate), (best_b - best_a - min_core) // 2)
+            if best_b - best_a >= min_core:
+                return lo + best_a, lo + best_b
+
+    active = np.flatnonzero(env_lo >= peak_lo * 0.34)
+    if active.size < min_core:
         return lo, hi
     r_lo = lo + int(active[0])
     r_hi = lo + int(active[-1]) + 1
-    if r_hi - r_lo < int(0.020 * sample_rate):
+    if r_hi - r_lo < min_core:
         return lo, hi
     return r_lo, r_hi
+
+
+def _align_splice_offset(ref_tail: np.ndarray, cand: np.ndarray, need_len: int) -> np.ndarray:
+    """Pick the sub-period offset in ``cand`` that phase-locks onto ``ref_tail`` at the crossfade."""
+    if cand.size < need_len:
+        return np.pad(cand, (0, need_len - cand.size))
+    max_off = cand.size - need_len
+    fade_n = min(ref_tail.size, need_len)
+    if max_off <= 0 or fade_n < 8:
+        return cand[:need_len].copy()
+    ref = ref_tail[:fade_n]
+    if float(np.dot(ref, ref)) < 1e-9:
+        return cand[:need_len].copy()
+
+    step = max(1, max_off // 24)
+    best_off = 0
+    best_score = -1e18
+    for off in range(0, max_off + 1, step):
+        seg = cand[off : off + fade_n]
+        score = float(np.dot(ref, seg))
+        if score > best_score:
+            best_score = score
+            best_off = off
+    if step > 1:
+        fine_lo = max(0, best_off - step)
+        fine_hi = min(max_off, best_off + step)
+        for off in range(fine_lo, fine_hi + 1):
+            seg = cand[off : off + fade_n]
+            score = float(np.dot(ref, seg))
+            if score > best_score:
+                best_score = score
+                best_off = off
+    return cand[best_off : best_off + need_len].copy()
+
+
+def _blend_consonant_aperiodic(
+    voiced_chunk: np.ndarray,
+    raw_chunk: np.ndarray,
+    g_seg: np.ndarray,
+    sample_rate: int,
+) -> np.ndarray:
+    """Keep pitched voicing below 3 kHz while taking unvoiced/fricative air above 3 kHz from ``raw_chunk``."""
+    n = voiced_chunk.size
+    if n < 32:
+        return (g_seg * voiced_chunk + (1.0 - g_seg) * raw_chunk).astype(np.float32)
+    cutoff = min(3000.0, 0.45 * sample_rate) / (0.5 * sample_rate)
+    sos = signal.butter(2, cutoff, btype="low", output="sos")
+    lo_voiced = signal.sosfiltfilt(sos, voiced_chunk).astype(np.float32)
+    lo_raw = signal.sosfiltfilt(sos, raw_chunk).astype(np.float32)
+    hi_raw = raw_chunk - lo_raw
+    lo_mix = g_seg * lo_voiced + (1.0 - g_seg) * lo_raw
+    return (lo_mix + hi_raw).astype(np.float32)
 
 
 def _phase_locked_presustain(
@@ -1200,7 +1307,7 @@ def _phase_locked_presustain(
     min_samples: int,
     target_hz: float,
 ) -> np.ndarray:
-    """Extend a short vowel chunk with phase-aligned interior loops so stretch stays <= 3.6x."""
+    """Extend a short vowel chunk with phase-aligned interior loops so stretch stays <= 4.5x."""
     if vowel_chunk.size >= min_samples:
         return vowel_chunk
     period = max(24, int(round(sample_rate / max(target_hz, 55.0))))
@@ -1248,8 +1355,10 @@ def _sing_stretch_word(
     target_hz: float,
     ref_f0: float,
     vowel_spans: Sequence[tuple[int, int, float]],
+    unshifted: np.ndarray | None = None,
+    voiced_gate: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Formant-preserving full-word pitch shift + alignment-guided vowel sustain.
+    """Single-pass formant-preserving vowel sustain with unshifted unvoiced consonants.
 
     Returns ``(audio_out, src_knots, dst_knots)`` at ``sample_rate``.
     """
@@ -1260,6 +1369,13 @@ def _sing_stretch_word(
             np.array([0.0, float(max(1, n_in))], dtype=np.float64),
             np.array([0.0, float(n_out)], dtype=np.float64),
         )
+
+    raw_src = unshifted if (unshifted is not None and unshifted.size == n_in) else flattened
+    v_gate = (
+        voiced_gate
+        if (voiced_gate is not None and voiced_gate.size == n_in)
+        else np.ones(n_in, dtype=np.float32)
+    )
 
     pitch_scale = float(np.clip(target_hz / max(ref_f0, 45.0), 0.4, 2.8))
     min_span = int(0.020 * sample_rate)
@@ -1274,28 +1390,21 @@ def _sing_stretch_word(
             target_hz=target_hz,
             fallback_f0=ref_f0,
         )
+        raw_rs = _resample(raw_src, n_in, n_out)
+        gate_rs = np.clip(_resample(v_gate, n_in, n_out), 0.0, 1.0)
+        blended = _blend_consonant_aperiodic(warped, raw_rs, gate_rs, sample_rate)
+        out_short = (gate_rs * warped + (1.0 - gate_rs) * blended).astype(np.float32)
         return (
-            warped,
+            out_short,
             np.array([0.0, float(n_in)], dtype=np.float64),
             np.array([0.0, float(n_out)], dtype=np.float64),
         )
-
-    # Step 1: Pitch-shift the entire flattened word (vowels + voiced consonants) at 1.0x duration
-    # with formant preservation so onsets and codas match the musical target pitch seamlessly.
-    pitched = _stretch_segment(
-        flattened,
-        sample_rate,
-        n_in,
-        pitch_scale=pitch_scale,
-        target_hz=target_hz,
-        fallback_f0=ref_f0,
-    )
 
     usable: list[tuple[int, int, float]] = []
     for lo, hi, weight in vowel_spans:
         lo_c = max(0, min(n_in, int(lo)))
         hi_c = max(lo_c, min(n_in, int(hi)))
-        lo_c, hi_c = _refine_vowel_core(pitched, lo_c, hi_c, sample_rate)
+        lo_c, hi_c = _refine_vowel_core(flattened, lo_c, hi_c, sample_rate)
         if hi_c - lo_c < min_span:
             continue
         if usable and lo_c - usable[-1][1] < min_gap:
@@ -1305,28 +1414,31 @@ def _sing_stretch_word(
             usable.append((lo_c, hi_c, float(weight)))
 
     if not usable:
-        fallback_spans = _acoustic_vowel_spans(pitched, sample_rate, target_hz)
+        fallback_spans = _acoustic_vowel_spans(flattened, sample_rate, ref_f0)
         for lo, hi, weight in fallback_spans:
-            lo_r, hi_r = _refine_vowel_core(pitched, lo, hi, sample_rate)
+            lo_r, hi_r = _refine_vowel_core(flattened, lo, hi, sample_rate)
             if hi_r - lo_r >= min_span:
                 usable.append((lo_r, hi_r, weight))
 
     if not usable:
         warped = _stretch_segment(
-            pitched,
+            flattened,
             sample_rate,
             n_out,
-            pitch_scale=1.0,
+            pitch_scale=pitch_scale,
             target_hz=target_hz,
-            fallback_f0=target_hz,
+            fallback_f0=ref_f0,
         )
+        raw_rs = _resample(raw_src, n_in, n_out)
+        gate_rs = np.clip(_resample(v_gate, n_in, n_out), 0.0, 1.0)
+        out_fb = (gate_rs * warped + (1.0 - gate_rs) * raw_rs).astype(np.float32)
         return (
-            warped,
+            out_fb,
             np.array([0.0, float(n_in)], dtype=np.float64),
             np.array([0.0, float(n_out)], dtype=np.float64),
         )
 
-    # Step 2: Partition into consonant (1.0x) and vowel (sustained) intervals and crossfade cleanly.
+    # Partition into consonant (1.0x) and vowel (sustained) intervals and render each in one pass.
     extra_total = n_out - n_in
     scores = np.array([(hi - lo) * max(w, 0.1) for lo, hi, w in usable], dtype=np.float64)
     alloc_float = extra_total * (scores / max(float(np.sum(scores)), 1e-9))
@@ -1356,6 +1468,8 @@ def _sing_stretch_word(
     out = np.zeros(n_out, dtype=np.float32)
     w_sum = np.zeros(n_out, dtype=np.float32)
     half_xfade = max(16, int(0.008 * sample_rate))
+    target_period = max(24, min(int(0.016 * sample_rate), int(round(sample_rate / max(target_hz, 55.0)))))
+    src_period = max(24, min(int(0.016 * sample_rate), int(round(sample_rate / max(ref_f0, 55.0)))))
 
     src_knots = [0.0]
     dst_knots = [0.0]
@@ -1377,29 +1491,7 @@ def _sing_stretch_word(
         ext_d1 = d1 + pad_r
         need_len = ext_d1 - ext_d0
 
-        chunk_in = pitched[ext_s0:ext_s1]
-        if is_vowel and need_len != chunk_in.size:
-            if need_len > int(chunk_in.size * 3.6):
-                chunk_in = _phase_locked_presustain(
-                    chunk_in,
-                    sample_rate,
-                    max(chunk_in.size, int(math.ceil(need_len / 3.2))),
-                    target_hz,
-                )
-            chunk_out = _stretch_segment(
-                chunk_in,
-                sample_rate,
-                need_len,
-                pitch_scale=1.0,
-                target_hz=target_hz,
-                fallback_f0=target_hz,
-            )
-        elif chunk_in.size == need_len:
-            chunk_out = chunk_in.copy()
-        else:
-            chunk_out = _resample(chunk_in, chunk_in.size, need_len)
-
-        win = np.ones(need_len, dtype=np.float32)
+        fade_l = 0
         if seg_idx > 0 and pad_l > 0:
             prev_s0, prev_s1, prev_d0, prev_d1, _pv = segments[seg_idx - 1]
             fade_l = 2 * min(
@@ -1411,10 +1503,10 @@ def _sing_stretch_word(
                 (s1 - s0) // 2,
                 (d1 - d0) // 2,
             )
-            if fade_l > 1 and fade_l <= need_len:
-                win[:fade_l] = 0.5 * (
-                    1.0 - np.cos(np.pi * np.arange(fade_l, dtype=np.float32) / fade_l)
-                )
+            if fade_l > need_len:
+                fade_l = 0
+
+        fade_r = 0
         if seg_idx + 1 < len(segments) and pad_r > 0:
             nxt_s0, nxt_s1, nxt_d0, nxt_d1, _nv = segments[seg_idx + 1]
             fade_r = 2 * min(
@@ -1426,10 +1518,78 @@ def _sing_stretch_word(
                 (nxt_s1 - nxt_s0) // 2,
                 (nxt_d1 - nxt_d0) // 2,
             )
-            if fade_r > 1 and fade_r <= need_len:
-                win[-fade_r:] *= 0.5 * (
-                    1.0 + np.cos(np.pi * np.arange(fade_r, dtype=np.float32) / fade_r)
+            if fade_r > need_len:
+                fade_r = 0
+
+        boundary_voiced = (
+            fade_l > 8
+            and float(np.mean(v_gate[max(0, s0 - pad_l) : min(n_in, s0 + pad_l + 1)])) > 0.28
+        )
+
+        if is_vowel:
+            chunk_in = flattened[ext_s0:ext_s1]
+            extra_out = target_period if boundary_voiced else 0
+            ask_len = need_len + extra_out
+            if ask_len > int(chunk_in.size * 4.5):
+                chunk_in = _phase_locked_presustain(
+                    chunk_in,
+                    sample_rate,
+                    max(chunk_in.size, int(math.ceil(ask_len / 3.8))),
+                    ref_f0,
                 )
+            cand = _stretch_segment(
+                chunk_in,
+                sample_rate,
+                ask_len,
+                pitch_scale=pitch_scale,
+                target_hz=target_hz,
+                fallback_f0=ref_f0,
+            )
+            if extra_out > 0:
+                chunk_out = _align_splice_offset(out[ext_d0 : ext_d0 + fade_l], cand, need_len)
+            else:
+                chunk_out = cand[:need_len] if cand.size >= need_len else np.pad(cand, (0, need_len - cand.size))
+        else:
+            raw_seg = raw_src[ext_s0:ext_s1]
+            g_seg = v_gate[ext_s0:ext_s1]
+            if raw_seg.size != need_len:
+                raw_seg = _resample(raw_seg, raw_seg.size, need_len)
+                g_seg = np.clip(_resample(g_seg, g_seg.size, need_len), 0.0, 1.0)
+
+            if float(np.max(g_seg)) < 0.12:
+                # Purely unvoiced consonant (/s, ʃ, f, t, k, p/): keep untouched neural audio.
+                chunk_out = raw_seg.copy()
+            else:
+                extra_src = min(src_period, ext_s0) if boundary_voiced else 0
+                c_src = flattened[ext_s0 - extra_src : ext_s1]
+                ask_c = need_len + extra_src
+                pitched_c = _stretch_segment(
+                    c_src,
+                    sample_rate,
+                    ask_c,
+                    pitch_scale=pitch_scale,
+                    target_hz=target_hz,
+                    fallback_f0=ref_f0,
+                )
+                if extra_src > 0:
+                    voiced_c = _align_splice_offset(out[ext_d0 : ext_d0 + fade_l], pitched_c, need_len)
+                else:
+                    voiced_c = (
+                        pitched_c[:need_len]
+                        if pitched_c.size >= need_len
+                        else np.pad(pitched_c, (0, need_len - pitched_c.size))
+                    )
+                chunk_out = _blend_consonant_aperiodic(voiced_c, raw_seg, g_seg, sample_rate)
+
+        win = np.ones(need_len, dtype=np.float32)
+        if fade_l > 1:
+            win[:fade_l] = 0.5 * (
+                1.0 - np.cos(np.pi * np.arange(fade_l, dtype=np.float32) / fade_l)
+            )
+        if fade_r > 1:
+            win[-fade_r:] *= 0.5 * (
+                1.0 + np.cos(np.pi * np.arange(fade_r, dtype=np.float32) / fade_r)
+            )
 
         out[ext_d0:ext_d1] += chunk_out * win
         w_sum[ext_d0:ext_d1] += win
@@ -1472,16 +1632,47 @@ def _spans_for_piecewise_render(
     return _compact_viseme_spans(pieces)
 
 
+def _map_voiced_envelope(
+    voiced_gate: np.ndarray,
+    src_knots: np.ndarray,
+    dst_knots: np.ndarray,
+    n_out: int,
+) -> np.ndarray:
+    """Project source ``voiced_gate`` onto the stretched note clock ``[0, n_out]``."""
+    if n_out <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if voiced_gate.size == 0 or src_knots.size < 2 or dst_knots.size < 2:
+        return np.ones(n_out, dtype=np.float32)
+    dst_idx = np.arange(n_out, dtype=np.float64)
+    src_pos = np.clip(
+        np.interp(dst_idx, dst_knots, src_knots),
+        0.0,
+        float(max(0, voiced_gate.size - 1)),
+    )
+    src_idx = np.arange(voiced_gate.size, dtype=np.float64)
+    mapped = np.interp(src_pos, src_idx, voiced_gate.astype(np.float64)).astype(np.float32)
+    # Mark interior stretched vowel regions (>1.15x local slope) as fully voiced.
+    for k in range(len(src_knots) - 1):
+        ds = float(src_knots[k + 1] - src_knots[k])
+        dd = float(dst_knots[k + 1] - dst_knots[k])
+        if ds > 0 and dd > ds * 1.15:
+            d0 = max(0, min(n_out, int(round(dst_knots[k]))))
+            d1 = max(d0, min(n_out, int(round(dst_knots[k + 1]))))
+            mapped[d0:d1] = 1.0
+    return np.clip(mapped, 0.0, 1.0)
+
+
 def _apply_sing_vibrato(
     audio: np.ndarray,
     sample_rate: int,
     *,
+    voiced_env: np.ndarray | None = None,
     rate_hz: float = 5.2,
     depth_cents: float = 20.0,
     delay_sec: float = 0.14,
     ramp_sec: float = 0.16,
 ) -> np.ndarray:
-    """Apply subtle delayed singing vibrato via zero-drift fractional-delay interpolation."""
+    """Apply subtle delayed singing vibrato on voiced frames only with zero unvoiced drift."""
     n = audio.size
     if n < int(0.36 * sample_rate):
         return audio
@@ -1502,12 +1693,91 @@ def _apply_sing_vibrato(
         tail_prog = np.clip((total_sec - t[tail_mask]) / tail_sec, 0.0, 1.0)
         env[tail_mask] *= 0.5 * (1.0 - np.cos(np.pi * tail_prog))
 
-    cents = depth_cents * env * np.sin(2.0 * np.pi * rate_hz * (t - delay_sec))
-    ratio = 2.0 ** (cents / 1200.0)
-    offset = np.cumsum(ratio - 1.0)
-    offset -= np.linspace(offset[0], offset[-1], n)
+    if voiced_env is not None and voiced_env.size == n:
+        v_mask = np.clip(voiced_env.astype(np.float64), 0.0, 1.0)
+        smooth_n = max(16, int(0.022 * sample_rate))
+        if n > smooth_n:
+            kern = np.hanning(smooth_n)
+            kern /= max(float(np.sum(kern)), 1e-9)
+            v_mask = np.convolve(v_mask, kern, mode="same")
+        env *= np.clip(v_mask, 0.0, 1.0)
+
+    if float(np.max(env)) < 1e-4:
+        return audio
+
+    max_disp = (sample_rate * (math.log(2.0) / 1200.0) * depth_cents) / (2.0 * math.pi * rate_hz)
+    offset = -max_disp * env * np.cos(2.0 * math.pi * rate_hz * (t - delay_sec))
     read_pos = np.clip(idx + offset, 0.0, float(n - 1))
     return np.interp(read_pos, idx, audio).astype(np.float32)
+
+
+def _deess_and_normalize_sing(
+    audio: np.ndarray,
+    voiced_env: np.ndarray,
+    sample_rate: int,
+    *,
+    target_peak: float,
+) -> np.ndarray:
+    """Tame harsh sibilance (>3.8 kHz) and normalize note loudness by voiced body rather than spikes."""
+    n = audio.size
+    if n < 32:
+        return audio
+    out = audio.astype(np.float32, copy=True)
+
+    # Gently tuck overly long unvoiced trailing hiss (>50 ms coda) so sung syllables release cleanly.
+    voiced_idx = np.flatnonzero(voiced_env > 0.20)
+    if voiced_idx.size > 0:
+        coda_start = int(voiced_idx[-1]) + 1
+        coda_len = n - coda_start
+        keep_coda = int(0.048 * sample_rate)
+        if coda_len > keep_coda + int(0.012 * sample_rate):
+            taper_start = coda_start + keep_coda
+            taper_len = n - taper_start
+            prog = np.arange(taper_len, dtype=np.float32) / float(max(1, taper_len))
+            taper = 0.25 + 0.75 * 0.5 * (1.0 + np.cos(np.pi * prog))
+            out[taper_start:] *= taper
+
+    # Perfect-reconstruction split-band dynamic de-esser above 3.8 kHz.
+    cutoff = min(3800.0, 0.45 * sample_rate) / (0.5 * sample_rate)
+    sos = signal.butter(2, cutoff, btype="low", output="sos")
+    lo_band = signal.sosfiltfilt(sos, out).astype(np.float32)
+    hi_band = out - lo_band
+
+    v_mask = voiced_env > 0.45
+    vowel_rms = (
+        float(np.sqrt(np.mean(lo_band[v_mask] * lo_band[v_mask]) + 1e-12))
+        if np.any(v_mask)
+        else float(np.sqrt(np.mean(lo_band * lo_band) + 1e-12))
+    )
+    win = max(16, int(0.006 * sample_rate))
+    kern = np.full(win, 1.0 / win, dtype=np.float32)
+    env_lo = np.sqrt(np.convolve(lo_band * lo_band, kern, mode="same") + 1e-12)
+    env_hi = np.sqrt(np.convolve(hi_band * hi_band, kern, mode="same") + 1e-12)
+
+    cap = np.maximum(vowel_rms * 0.18, env_lo * 0.38)
+    if np.any(env_hi > cap):
+        gain_hi = np.clip(cap / np.maximum(env_hi, 1e-7), 0.16, 1.0).astype(np.float32)
+        smooth_g = max(8, int(0.004 * sample_rate))
+        if n > smooth_g:
+            gk = np.hanning(smooth_g).astype(np.float32)
+            gk /= max(float(np.sum(gk)), 1e-9)
+            gain_hi = np.convolve(gain_hi, gk, mode="same").astype(np.float32)
+        out = lo_band + hi_band * np.clip(gain_hi, 0.16, 1.0)
+
+    voiced_peak = float(np.max(np.abs(out[v_mask]))) if np.any(v_mask) else 0.0
+    full_peak = float(np.max(np.abs(out)))
+    ref_peak = max(voiced_peak, full_peak * 0.72)
+    if ref_peak > 1e-6:
+        out *= target_peak / ref_peak
+    new_peak = float(np.max(np.abs(out)))
+    if new_peak > target_peak:
+        knee = 0.90 * target_peak
+        excess = np.abs(out) > knee
+        if np.any(excess):
+            sign = np.sign(out[excess])
+            over = (np.abs(out[excess]) - knee) / max(target_peak - knee, 1e-6)
+            out[excess] = sign * (knee + (target_peak - knee) * np.tanh(over))
+    return out.astype(np.float32, copy=False)
 
 
 def _speech_pause_seconds(text: str) -> float:
@@ -1644,7 +1914,7 @@ def _synthesize_sing(
 
     folded_hz = voice_folded_hz(raw_hz, voice, ensemble=ensemble)
     base_f0 = voice_base_hz(voice)
-    flattened, ref_f0 = _flatten_pitch_contour(source_44k, SAMPLE_RATE, base_f0)
+    flattened, ref_f0, voiced_gate = _flatten_pitch_contour_with_gate(source_44k, SAMPLE_RATE, base_f0)
 
     spans_44k = _scaled_trimmed_alignments(
         pairs,
@@ -1664,6 +1934,8 @@ def _synthesize_sing(
         target_hz=folded_hz,
         ref_f0=ref_f0,
         vowel_spans=vowel_spans,
+        unshifted=source_44k,
+        voiced_gate=voiced_gate,
     )
     if out.size < n_out_44k:
         out = np.pad(out, (0, n_out_44k - out.size))
@@ -1672,13 +1944,12 @@ def _synthesize_sing(
     else:
         out = out.copy()
 
-    out = _apply_sing_vibrato(out, SAMPLE_RATE)
+    out_voiced = _map_voiced_envelope(voiced_gate, src_knots, dst_knots, n_out_44k)
+    out = _apply_sing_vibrato(out, SAMPLE_RATE, voiced_env=out_voiced)
 
     alpha = "".join(ch for ch in text.lower() if ch.isalpha())
     target_peak = 0.64 if (alpha in _UNSTRESSED_SING_WORDS and seconds <= 0.42) else 0.80
-    peak = float(np.max(np.abs(out)))
-    if peak > 1e-6:
-        out *= target_peak / peak
+    out = _deess_and_normalize_sing(out, out_voiced, SAMPLE_RATE, target_peak=target_peak)
     _apply_edges(out, attack_sec=0.008, release_sec=0.012)
 
     total = out.size / SAMPLE_RATE
