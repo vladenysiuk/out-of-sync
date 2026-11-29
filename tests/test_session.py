@@ -102,6 +102,23 @@ async def test_cancel_at_300ms_drains_queue_and_keeps_client_usable(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reasoning_heartbeat_does_not_burn_first_token_budget(tmp_path):
+    async def complete(provider, messages, turn):
+        yield ""
+        await asyncio.sleep(0.2)
+        yield "Hi"
+
+    session = _session(complete, first=0.05, gap=0.5, tmp_path=tmp_path)
+    texts = []
+    async for segment in session.stream_reply(session.history.messages_for("hi")):
+        texts.append(segment.text)
+    assert texts == ["Hi"]
+    assert session.last_stats is not None
+    assert session.last_stats.ttft_ms is not None
+    assert session.last_stats.ttft_ms > 50
+
+
+@pytest.mark.asyncio
 async def test_first_token_timeout_uses_fallback_once(tmp_path):
     seen = []
 

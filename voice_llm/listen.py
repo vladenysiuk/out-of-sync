@@ -70,6 +70,7 @@ class UserEvent:
         "utterance",
         "eof",
         "hush",
+        "pause",
         "new_chat",
         "select_chat",
         "delete_chat",
@@ -281,6 +282,12 @@ class VadSegmenter:
         audio = np.concatenate(self._captured)
         self._reset_utterance()
         return VadEvent(kind="utterance", audio=audio)
+
+    def reset(self) -> None:
+        """Drop in-progress and pre-roll audio without emitting an utterance."""
+        self._remainder = np.zeros(0, dtype=np.float32)
+        self._pre_roll.clear()
+        self._reset_utterance()
 
     def _step(
         self,
@@ -587,7 +594,13 @@ MicMode = Literal["off", "auto"]
 
 
 class MicController:
-    """Runtime microphone controller supporting Off, Auto VAD, Hold-to-Talk, and passive recording taps."""
+    """Runtime microphone controller for Off, open-mic VAD, and hold-to-talk.
+
+    Hold-to-talk uses the same VAD, word probe, and barge-in path as open mic.
+    While the key is up the samples are muted, so nothing is transcribed and
+    the singers stay on their current performance. The input device stays open
+    so pressing the key does not restart capture or the playback clock.
+    """
 
     def __init__(
         self,
@@ -636,6 +649,7 @@ class MicController:
         self._stream_lock = Lock()
         self._mode: MicMode = "off"
         self._ptt_active = False
+        self._input_latched = bool(open_hardware)
         self._passive_capture = False
         self._warming = False
         self._warmed = self._custom_transcribe and self._custom_scorer
@@ -652,6 +666,8 @@ class MicController:
             daemon=True,
         )
         self._worker.start()
+        if self._input_latched:
+            self._sync_hardware()
 
     def snapshot(self) -> dict[str, object]:
         """Current JSON-serializable microphone state for ``GET /state``."""
@@ -671,39 +687,42 @@ class MicController:
         target: MicMode = "auto" if cleaned == "auto" else "off"
         with self._lock:
             if self._closed:
-                return self.snapshot()
-            prev = self._mode
-            self._mode = target
-            if target == "off":
-                self._error = ""
-        if prev != target:
-            self._cmd_q.put_nowait(("reset_vad", None))
+                closed = True
+            else:
+                closed = False
+                prev = self._mode
+                self._mode = target
+                if target == "off":
+                    self._error = ""
+                if prev != target:
+                    self._cmd_q.put_nowait(("reset_vad", None))
+        if closed:
+            return self.snapshot()
         if target == "auto":
             self._ensure_warm_async()
         self._sync_hardware()
         return self.snapshot()
 
     def set_ptt(self, active: bool) -> dict[str, object]:
-        """Begin or finish Hold-to-Talk capture, bypassing VAD silence cutoffs while held."""
+        """Open or mute hold-to-talk. While held, audio follows the open-mic VAD path."""
         want = bool(active)
-        changed = False
         with self._lock:
             if self._closed:
-                return self.snapshot()
-            if self._ptt_active != want:
-                self._ptt_active = want
-                changed = True
+                closed = True
+            else:
+                closed = False
+                if self._ptt_active != want:
+                    self._ptt_active = want
+                    if want:
+                        self._input_latched = True
+                        self._cmd_q.put_nowait(("ptt_start", None))
+                    else:
+                        self._cmd_q.put_nowait(("ptt_stop", None))
+        if closed:
+            return self.snapshot()
         if want:
             self._ensure_warm_async()
-            self._sync_hardware()
-            with self._lock:
-                still_active = self._ptt_active
-            if changed and still_active:
-                self._cmd_q.put_nowait(("ptt_start", None))
-        else:
-            if changed:
-                self._cmd_q.put_nowait(("ptt_stop", None))
-            self._sync_hardware()
+        self._sync_hardware()
         return self.snapshot()
 
     def set_audio_tap(
@@ -729,6 +748,7 @@ class MicController:
             self._closed = True
             self._mode = "off"
             self._ptt_active = False
+            self._input_latched = False
             self._passive_capture = False
             self._audio_tap = None
         self._sync_hardware()
@@ -768,7 +788,10 @@ class MicController:
         with self._stream_lock:
             with self._lock:
                 want_open = (not self._closed) and (
-                    self._mode == "auto" or self._ptt_active or self._passive_capture
+                    self._mode == "auto"
+                    or self._ptt_active
+                    or self._passive_capture
+                    or self._input_latched
                 )
             is_open = self._processing is not None or self._stream is not None
             if want_open and not is_open:
@@ -840,22 +863,28 @@ class MicController:
             pass
 
     def _on_samples(self, audio: np.ndarray) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            tap = self._audio_tap
-            active_for_asr = self._mode == "auto" or self._ptt_active
         samples = np.asarray(audio, dtype=np.float32).reshape(-1)
         if samples.size == 0:
             return
         copied = samples.copy()
+        with self._lock:
+            if self._closed:
+                return
+            tap = self._audio_tap
+            # Queue under the same lock as mode/PTT changes so a mute cannot
+            # land in front of samples that were captured while the mic was open.
+            if self._mode == "auto" or self._ptt_active:
+                self._cmd_q.put_nowait(("audio", copied))
         if tap is not None:
             try:
                 tap(copied)
             except Exception:
                 pass
-        if active_for_asr:
-            self._cmd_q.put_nowait(("audio", copied))
+
+    def _emit_transcript(self, audio: np.ndarray) -> None:
+        raw_text = self._transcribe(audio, MIC_SAMPLE_RATE) if audio.size else ""
+        cleaned = normalize_transcript(raw_text, self._names)
+        self._emit(UserEvent("utterance", text=cleaned, source="mic"))
 
     def _make_segmenter(self) -> VadSegmenter:
         scorer = self._score_frame or SileroFrameScorer()
@@ -872,8 +901,6 @@ class MicController:
         segmenter: VadSegmenter | None = None
         word_emitted = False
         next_probe_frame = probe_start_frames
-        ptt_recording = False
-        ptt_buffers: list[np.ndarray] = []
 
         while True:
             kind, payload = self._cmd_q.get()
@@ -886,43 +913,27 @@ class MicController:
                 next_probe_frame = probe_start_frames
                 continue
             if kind == "ptt_start":
-                ptt_recording = True
-                ptt_buffers = []
-                if segmenter is not None:
-                    segmenter.flush()
-                word_emitted = False
-                next_probe_frame = probe_start_frames
-                self._emit(UserEvent("barge_in", source="mic"))
+                with self._lock:
+                    auto_mode = self._mode == "auto"
+                # Open mic is already running this segmenter; don't discard it.
+                if not auto_mode and segmenter is not None:
+                    segmenter.reset()
+                    word_emitted = False
+                    next_probe_frame = probe_start_frames
                 continue
             if kind == "ptt_stop":
-                if not ptt_recording:
+                with self._lock:
+                    auto_mode = self._mode == "auto"
+                if auto_mode or segmenter is None:
                     continue
-                ptt_recording = False
-                captured = (
-                    np.concatenate(ptt_buffers)
-                    if ptt_buffers
-                    else np.zeros(0, dtype=np.float32)
-                )
-                ptt_buffers = []
-                raw_text = (
-                    self._transcribe(captured, MIC_SAMPLE_RATE)
-                    if captured.size > 0
-                    else ""
-                )
-                cleaned = normalize_transcript(raw_text, self._names)
-                self._emit(UserEvent("utterance", text=cleaned, source="mic"))
+                flushed = segmenter.flush()
+                word_emitted = False
+                next_probe_frame = probe_start_frames
+                if flushed is not None and flushed.audio is not None:
+                    self._emit_transcript(flushed.audio)
                 continue
 
             if kind != "audio" or payload is None:
-                continue
-
-            if ptt_recording:
-                ptt_buffers.append(payload)
-                continue
-
-            with self._lock:
-                auto_mode = self._mode == "auto"
-            if not auto_mode:
                 continue
 
             if segmenter is None:
@@ -948,9 +959,7 @@ class MicController:
                 elif vad_event.kind == "utterance" and vad_event.audio is not None:
                     word_emitted = False
                     next_probe_frame = probe_start_frames
-                    raw_text = self._transcribe(vad_event.audio, MIC_SAMPLE_RATE)
-                    cleaned = normalize_transcript(raw_text, self._names)
-                    self._emit(UserEvent("utterance", text=cleaned, source="mic"))
+                    self._emit_transcript(vad_event.audio)
 
             if (
                 not self._closed

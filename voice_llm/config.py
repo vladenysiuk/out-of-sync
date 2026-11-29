@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from voice_llm.provider import SPECS, Provider, load_api_key, make_provider
+from voice_llm.provider import SPECS, Provider, director_reasoning_effort, load_api_key, make_provider
 
 DEFAULT_PROMPTS = {
     "chat": "prompts/chat.txt",
@@ -64,11 +64,14 @@ class ChatConfig:
     chorus_mode: Literal["channels", "turns"] = "channels"
     director_enabled: bool = True
     show_notes: bool = True
+    debug: bool = False
     stage_enabled: bool = True
     stage_port: int = DEFAULT_STAGE_PORT
     stage_props: list[tuple[str, str]] = field(default_factory=lambda: list(DEFAULT_STAGE_PROPS))
     stage_models: list[str] | None = None
     stage_camera: bool = False
+    stage_gestures: bool = False
+    stage_place: str = "studio"
     listen_enabled: bool = False
     stt_model: str = DEFAULT_STT_MODEL
     stt_quantization: str | None = DEFAULT_STT_QUANTIZATION
@@ -145,6 +148,7 @@ class ChatConfig:
             load_api_key(env_path, SPECS[name].key_env),
             model=model,
             base_url=endpoint.base_url,
+            reasoning_effort=director_reasoning_effort(name, model) if director else None,
         )
 
 
@@ -170,9 +174,15 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         show_notes,
     ) = _chorus_roster(raw.get("chorus"))
     provider, endpoints = _provider_settings(raw, director_model)
-    stage_enabled, stage_port, stage_props, stage_models, stage_camera = _stage_settings(
-        raw.get("stage")
-    )
+    (
+        stage_enabled,
+        stage_port,
+        stage_props,
+        stage_models,
+        stage_camera,
+        stage_gestures,
+        stage_place,
+    ) = _stage_settings(raw.get("stage"))
     (
         listen_enabled,
         stt_model,
@@ -197,11 +207,14 @@ def load_config(path: Path | None, root: Path) -> ChatConfig:
         chorus_mode=chorus_mode,
         director_enabled=director_enabled,
         show_notes=show_notes,
+        debug=bool(raw.get("debug", False)),
         stage_enabled=stage_enabled,
         stage_port=stage_port,
         stage_props=stage_props,
         stage_models=stage_models,
         stage_camera=stage_camera,
+        stage_gestures=stage_gestures,
+        stage_place=stage_place,
         listen_enabled=listen_enabled,
         stt_model=stt_model,
         stt_quantization=stt_quantization,
@@ -316,10 +329,10 @@ def _chorus_roster(
 
 def _stage_settings(
     section: object,
-) -> tuple[bool, int, list[tuple[str, str]], list[str] | None, bool]:
-    """Whether the browser stage opens, its port, initial props, optional VRM models, and webcam mirror."""
+) -> tuple[bool, int, list[tuple[str, str]], list[str] | None, bool, bool, str]:
+    """Stage page, port, props, models, webcam, hand gestures, and opening backdrop."""
     if section is None:
-        return True, DEFAULT_STAGE_PORT, list(DEFAULT_STAGE_PROPS), None, False
+        return True, DEFAULT_STAGE_PORT, list(DEFAULT_STAGE_PROPS), None, False, False, "studio"
     if not isinstance(section, dict):
         raise ValueError("stage must be a table")
     enabled = bool(section.get("enabled", True))
@@ -332,7 +345,20 @@ def _stage_settings(
         else _stage_props(section.get("props"))
     )
     models = _stage_models(section.get("models")) if "models" in section else None
-    return enabled, int(raw_port), props, models, bool(section.get("camera", False))
+    gestures = bool(section.get("gestures", False))
+    place = _stage_place(section.get("place", "studio"))
+    return enabled, int(raw_port), props, models, bool(section.get("camera", False)), gestures, place
+
+
+def _stage_place(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("stage.place must be a non-empty string")
+    from voice_llm.places import canonical_place
+
+    try:
+        return canonical_place(raw)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _stage_models(raw: object) -> list[str]:

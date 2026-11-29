@@ -2171,6 +2171,7 @@ class VoiceMixer:
         self._external_latency: float | None = None
         self._last_audio_at = 0.0
         self._frame_clock: int = 0
+        self._paused = False
 
         names = list(dict.fromkeys(channels)) or [VOICE]
         count = len(names)
@@ -2331,6 +2332,22 @@ class VoiceMixer:
         """Monotonic mixer sample counter incremented on every ``mix_block``."""
         with self._lock:
             return self._frame_clock
+
+    @property
+    def paused(self) -> bool:
+        """True while ``pause`` is holding every channel at its current sample."""
+        with self._lock:
+            return self._paused
+
+    def pause(self) -> None:
+        """Hold queued audio in place. ``mix_block`` emits silence and does not advance."""
+        with self._lock:
+            self._paused = True
+
+    def resume(self) -> None:
+        """Continue queued audio from the sample ``pause`` froze."""
+        with self._lock:
+            self._paused = False
 
     def enqueue(
         self,
@@ -2509,6 +2526,24 @@ class VoiceMixer:
 
     def mix_block(self, frames: int) -> np.ndarray:
         """Pull ``frames`` stereo samples across all active channels without gaps."""
+        with self._lock:
+            if self._paused:
+                tap = self._audio_tap
+                sr = int(self.sample_rate)
+                paused_out = True
+            else:
+                tap = None
+                sr = int(self.sample_rate)
+                paused_out = False
+        if paused_out:
+            out = np.zeros((max(0, int(frames)), 2), dtype=np.float32)
+            if tap is not None and frames > 0:
+                try:
+                    tap(out.copy(), sr)
+                except Exception:
+                    pass
+            return out
+
         out = np.zeros((frames, 2), dtype=np.float32)
         completed: list[Event] = []
         active_voices = 0

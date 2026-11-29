@@ -54,6 +54,7 @@ from voice_llm.props import (
     format_wardrobe,
     schedule_stage_prop,
 )
+from voice_llm.session import FirstTokenTimeout
 from voice_llm.stage_log import PublicEntry, StageLog
 from voice_llm.transport import (
     DEFAULT_BEATS_PER_BAR,
@@ -67,6 +68,9 @@ if TYPE_CHECKING:
     from voice_llm.chorus import Agent
     from voice_llm.faces import FaceStage
     from voice_llm.session import Session
+
+_FALLBACK_CUE_LIMIT = 160
+_EMPTY_BEAT_BACKOFF_SEC = 1.0
 
 log = logging.getLogger("voice_llm")
 
@@ -128,6 +132,8 @@ class DirectorPlan:
     key: str = "C major"
     bars: tuple[str, ...] = ()
     roles: dict[str, str] = field(default_factory=dict)
+    # True when the director model never answered and this beat is rotation.
+    fallback: bool = False
 
 
 def _extract_beat_value(inside: str) -> float:
@@ -847,6 +853,27 @@ class _DirectedCoordinator:
         while self.unmuted is not None and not self.unmuted.is_set():
             await self.unmuted.wait()
 
+    def _latest_user_cue(self) -> str:
+        """Stage direction for a rotation beat: the latest thing the user said."""
+        for entry in reversed(self.spec_entries):
+            if entry.speaker in self.by_name:
+                continue
+            text = " ".join(entry.text.split())
+            if not text:
+                continue
+            if len(text) > _FALLBACK_CUE_LIMIT:
+                text = text[: _FALLBACK_CUE_LIMIT - 3].rstrip() + "..."
+            return text
+        return "keep the show going"
+
+    def _rotation_plan(self, speaker: str) -> DirectorPlan:
+        return DirectorPlan(
+            action="speak",
+            speaker=speaker,
+            cue=self._latest_user_cue(),
+            fallback=True,
+        )
+
     def _next_spec_speaker(self) -> str:
         if self.spec_beats_since_user == 0 and self.addressed_speaker in self.by_name:
             return self.addressed_speaker
@@ -890,9 +917,12 @@ class _DirectedCoordinator:
                 raw = await self.director.complete_text(msgs)
         except asyncio.CancelledError:
             raise
+        except FirstTokenTimeout:
+            log.warning("director timed out before first token; rotating")
+            return self._rotation_plan(fallback)
         except Exception:
             log.warning("director call failed; falling back to rotation", exc_info=True)
-            return DirectorPlan(action="speak", speaker=fallback)
+            return self._rotation_plan(fallback)
 
         return parse_director_plan(
             raw,
@@ -960,7 +990,7 @@ class _DirectedCoordinator:
     # Background Producer (runs up to MAX_LOOKAHEAD_BEATS ahead in RAM)
     # ------------------------------------------------------------------
 
-    async def _produce_speak(self, beat: _QueuedBeat) -> None:
+    async def _produce_speak(self, beat: _QueuedBeat) -> bool:
         agent = self.by_name[beat.plan.speaker]
         work_q: asyncio.Queue[_SynthItem | None] = asyncio.Queue()
         segments: list[Segment] = []
@@ -1055,11 +1085,14 @@ class _DirectedCoordinator:
             raise
 
         spec_text = segments_to_markup(segments)
+        # An empty line still spends the turn, so the next miss rotates instead
+        # of calling the same singer with a blank cue again.
+        self.spec_last_speaker = agent.name
+        self.spec_beats_since_user += 1
         if spec_text:
             self._append_speculative(agent.name, spec_text)
-            self.spec_last_speaker = agent.name
-            self.spec_beats_since_user += 1
             self.planned_utterances += 1
+        return bool(spec_text)
 
     async def _produce_interject(self, beat: _QueuedBeat) -> None:
         victim = self.by_name[beat.plan.speaker]
@@ -1457,11 +1490,27 @@ class _DirectedCoordinator:
                     speak_plan = (
                         plan
                         if plan.action == "speak"
-                        else DirectorPlan(action="speak", speaker=plan.speaker, cue=plan.cue)
+                        else DirectorPlan(
+                            action="speak",
+                            speaker=plan.speaker,
+                            cue=plan.cue,
+                            fallback=plan.fallback,
+                        )
                     )
                     beat = _QueuedBeat(plan=speak_plan)
                     self.beat_queue.put_nowait(beat)
-                    await self._produce_speak(beat)
+                    spoke = await self._produce_speak(beat)
+                    if spoke:
+                        continue
+                    if speak_plan.fallback:
+                        await self._ahead_sem.acquire()
+                        self.beat_queue.put_nowait(
+                            _QueuedBeat(
+                                plan=DirectorPlan(action="yield", cue="director timed out")
+                            )
+                        )
+                        return
+                    await asyncio.sleep(_EMPTY_BEAT_BACKOFF_SEC)
         finally:
             self.beat_queue.put_nowait(None)
 

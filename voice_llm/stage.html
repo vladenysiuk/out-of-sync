@@ -491,19 +491,65 @@
     }
     #pip {
       position: absolute;
-      right: 14px;
-      bottom: 14px;
-      z-index: 5;
-      width: 176px;
-      border-radius: 14px;
+      left: 14px;
+      top: 14px;
+      z-index: 6;
+      width: 160px;
+      height: 160px;
+      border-radius: 16px;
       overflow: hidden;
       background: #0e1014;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-      cursor: pointer;
+      border: 1.5px solid rgba(255, 255, 255, 0.2);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #pip.dragging {
+      cursor: grabbing;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72), 0 0 0 2px rgba(127, 209, 174, 0.65);
     }
     #pip.selected {
-      box-shadow: 0 0 0 2px #7fd1ae, 0 10px 28px rgba(0, 0, 0, 0.55);
+      box-shadow: 0 0 0 2px #7fd1ae, 0 12px 32px rgba(0, 0, 0, 0.6);
+    }
+    #pip .pip-resize {
+      position: absolute;
+      width: 20px;
+      height: 20px;
+      z-index: 5;
+      touch-action: none;
+    }
+    #pip .pip-resize-nw { top: 0; left: 0; cursor: nwse-resize; }
+    #pip .pip-resize-ne { top: 0; right: 0; cursor: nesw-resize; }
+    #pip .pip-resize-sw { bottom: 0; left: 0; cursor: nesw-resize; }
+    #pip .pip-resize-se {
+      bottom: 0;
+      right: 0;
+      width: 24px;
+      height: 24px;
+      cursor: nwse-resize;
+    }
+    #pip .pip-resize-se::after {
+      content: "";
+      position: absolute;
+      right: 5px;
+      bottom: 5px;
+      width: 9px;
+      height: 9px;
+      border-right: 2px solid rgba(255, 255, 255, 0.65);
+      border-bottom: 2px solid rgba(255, 255, 255, 0.65);
+      border-bottom-right-radius: 3px;
+      transition: border-color 0.15s ease, opacity 0.15s ease;
+      opacity: 0.75;
+    }
+    #pip:hover .pip-resize-se::after,
+    #pip.resizing .pip-resize-se::after {
+      border-color: #7fd1ae;
+      opacity: 1;
+    }
+    #stage-slot[data-cam-layout="duet"] #pip .pip-resize {
+      display: none;
     }
     #pip .viewport {
       position: relative;
@@ -511,6 +557,7 @@
       height: 100%;
       overflow: hidden;
       transform: scaleX(-1);
+      pointer-events: none;
     }
     #pip video, #pip canvas {
       position: absolute;
@@ -531,15 +578,17 @@
       height: 64%;
     }
     #stage-slot[data-cam-layout="duet"] #pip {
-      left: 0;
-      right: 0;
-      bottom: 0;
-      width: 100%;
+      top: auto !important;
+      left: 0 !important;
+      right: 0 !important;
+      bottom: 0 !important;
+      width: 100% !important;
       height: 36% !important;
       border-radius: 0;
       border: none;
       border-top: 1px solid rgba(255, 255, 255, 0.16);
       box-shadow: none;
+      cursor: pointer;
     }
     #stage-slot[data-cam-layout="duet"] #pip.selected {
       box-shadow: inset 0 0 0 2px #7fd1ae;
@@ -834,6 +883,25 @@
     #btn-hush:hover {
       background: #362c22;
     }
+    #btn-pause {
+      font: 12.5px/1.2 inherit;
+      font-weight: 600;
+      color: #c6cfdf;
+      background: #1d212e;
+      border: 1px solid #30374b;
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
+    #btn-pause:hover {
+      background: #262c3d;
+    }
+    #btn-pause[aria-pressed="true"] {
+      background: #1e3b2f;
+      border-color: #7fd1ae;
+      color: #ebfff5;
+    }
     #mic-bar {
       display: flex;
       align-items: center;
@@ -1019,7 +1087,7 @@
             <button type="button" class="seg-btn" id="aspect-16-9" aria-pressed="false">16:9 Wide</button>
           </div>
           <div class="toolbar-group" role="group" aria-label="Recording options">
-            <button type="button" class="rec-opt-btn" id="opt-rec-mic" aria-pressed="false" title="Include your microphone in recorded MP4">Mic</button>
+            <button type="button" class="rec-opt-btn" id="opt-rec-mic" aria-pressed="true" title="Include your microphone in recorded MP4">Mic</button>
             <button type="button" class="rec-opt-btn" id="opt-rec-captions" aria-pressed="true" title="Show &amp; burn Reels karaoke captions">Captions</button>
             <button type="button" class="rec-opt-btn" id="opt-rec-countdown" aria-pressed="true" title="3-2-1 countdown before recording starts">3s</button>
           </div>
@@ -1043,8 +1111,8 @@
             <span id="caption-speaker"></span>
             <div id="caption-text"></div>
           </div>
-          <div id="plates"></div>
-          <div id="pip" hidden>
+          <div id="plates" hidden></div>
+          <div id="pip" hidden title="Drag to move · Drag corners to resize · Click to select You">
             <div class="viewport">
               <video id="cam" playsinline autoplay muted></video>
               <canvas id="cam-frame" aria-hidden="true"></canvas>
@@ -1052,6 +1120,10 @@
             </div>
             <div id="gesture-badge" hidden></div>
             <div class="pip-name">You</div>
+            <div class="pip-resize pip-resize-nw" data-corner="nw" aria-hidden="true"></div>
+            <div class="pip-resize pip-resize-ne" data-corner="ne" aria-hidden="true"></div>
+            <div class="pip-resize pip-resize-sw" data-corner="sw" aria-hidden="true"></div>
+            <div class="pip-resize pip-resize-se" data-corner="se" title="Drag corner to resize camera" aria-hidden="true"></div>
           </div>
         </div>
       </div>
@@ -1079,6 +1151,7 @@
           <form id="chat-form">
             <input id="chat-input" type="text" placeholder="Message the Chorus…" autocomplete="off">
             <button type="submit" id="btn-send">Send</button>
+            <button type="button" id="btn-pause" aria-pressed="false" title="Pause the singers and resume on the same beat">Pause</button>
             <button type="button" id="btn-hush" title="Stop current speech or song immediately">Stop</button>
           </form>
           <div id="mic-bar">
@@ -1174,6 +1247,7 @@
     const chatEmptyEl = document.getElementById("chat-empty");
     const chatForm = document.getElementById("chat-form");
     const chatInput = document.getElementById("chat-input");
+    const btnPause = document.getElementById("btn-pause");
     const btnHush = document.getElementById("btn-hush");
     const btnAutoMic = document.getElementById("btn-auto-mic");
     const autoMicLabel = document.getElementById("auto-mic-label");
@@ -1186,7 +1260,22 @@
     const vrmFileInput = document.getElementById("vrm-file-input");
     const gradient = toonGradient();
     let aspectMode = "9:16";
-    let camLayout = "duet";
+    let camLayout = "pip";
+    let gesturesEnabled = false;
+    let gesturesBootstrapped = false;
+    let pipNormX = 0.94;
+    let pipNormY = 0.03;
+    let pipNormSize = 0.36;
+    try {
+      const savedPip = JSON.parse(localStorage.getItem("chorus_pip_box_v1") || "null");
+      if (savedPip && typeof savedPip === "object") {
+        if (Number.isFinite(savedPip.x)) pipNormX = Math.min(1, Math.max(0, savedPip.x));
+        if (Number.isFinite(savedPip.y)) pipNormY = Math.min(1, Math.max(0, savedPip.y));
+        if (Number.isFinite(savedPip.size)) pipNormSize = Math.min(0.85, Math.max(0.18, savedPip.size));
+      }
+    } catch (err) {
+      // Ignore storage access errors in restricted contexts.
+    }
     let pendingVrmIndex = 0;
     let activeTab = "chat";
     let lastBootId = "";
@@ -1297,6 +1386,26 @@
 
     let state = { heads: [] };
     let stateAt = performance.now();
+    let pauseEpoch = 0;
+    let pauseBusy = false;
+    let pauseHold = null;
+
+    function pausedNow(snapshot) {
+      if (pauseHold !== null) return pauseHold;
+      return Boolean(snapshot && snapshot.paused);
+    }
+
+    function adoptState(next) {
+      if (!next || typeof next !== "object") return false;
+      const gen = Number(next.pause_gen) || 0;
+      const boot = next.boot_id || "";
+      if (boot && lastBootId && boot !== lastBootId) pauseEpoch = 0;
+      if (gen < pauseEpoch) return false;
+      pauseEpoch = gen;
+      state = next;
+      stateAt = performance.now();
+      return true;
+    }
     let fitted = false;
     let fitCount = -1;
     let fitMode = "face";
@@ -1360,6 +1469,7 @@
 
     function describe(snapshot) {
       const heads = snapshot.heads || [];
+      if (pausedNow(snapshot)) return "Paused.";
       if (snapshot.listening) return "Listening to you…";
       if (!heads.length) return "Waiting for the singers.";
       const anySinging = heads.some(function (head) { return !!head.singing; });
@@ -1380,7 +1490,14 @@
 
     let notesKey = "";
     function renderNotes(snapshot) {
-      const notes = (snapshot && snapshot.notes) || [];
+      if (!snapshot || !snapshot.debug) {
+        notesEl.hidden = true;
+        notesKey = "";
+        platesEl.hidden = true;
+        return;
+      }
+      platesEl.hidden = false;
+      const notes = snapshot.notes || [];
       const sig = JSON.stringify(notes);
       if (sig === notesKey) return;
       notesKey = sig;
@@ -2060,9 +2177,9 @@
     function prepareMotionClip(clip, metaVersion, vrm) {
       const armAxes = {};
       const humanoid = vrm && vrm.humanoid;
+      // Forearm roll turns the wrist inside out once finger tracks are dropped.
+      // Upper-arm roll aims the elbow hinge, so it has to stay or the forearm flexes backward.
       const armPairs = [
-        ["leftUpperArm", "leftLowerArm"],
-        ["rightUpperArm", "rightLowerArm"],
         ["leftLowerArm", "leftHand"],
         ["rightLowerArm", "rightHand"],
       ];
@@ -2090,7 +2207,6 @@
           const values = track.values;
           for (let cursor = 0; cursor < values.length; cursor += 2) values[cursor] = -values[cursor];
         }
-        // These clips roll the forearm around its length, which turns the wrist inside out.
         const axis = armAxes[name];
         if (axis && track.values) {
           const values = track.values;
@@ -2498,8 +2614,13 @@
       });
     }
 
+    function stageElapsed(now) {
+      if (pausedNow(state)) return 0;
+      return (now - stateAt) / 1000;
+    }
+
     function mouthAt(head, now) {
-      const elapsed = (now - stateAt) / 1000;
+      const elapsed = stageElapsed(now);
       const events = (head && head.timeline) || [];
       let chosen = null;
       for (let index = 0; index < events.length; index += 1) {
@@ -2516,6 +2637,7 @@
     }
 
     function animateSlot(slot, head, dt, now) {
+      if (pausedNow(state)) dt = 0;
       const singing = !!(head && head.singing);
       slot.halo.material.opacity = damp(slot.halo.material.opacity, singing ? 0.28 : 0.0, 6, dt);
       const vrm = slot.vrm;
@@ -2943,31 +3065,66 @@
     let gestureBadgeTimer = 0;
     let wardrobeKey = "";
 
+    function savePipBox() {
+      try {
+        localStorage.setItem("chorus_pip_box_v1", JSON.stringify({
+          x: Math.round(pipNormX * 10000) / 10000,
+          y: Math.round(pipNormY * 10000) / 10000,
+          size: Math.round(pipNormSize * 10000) / 10000,
+        }));
+      } catch (err) {
+        // Ignore storage errors.
+      }
+    }
+
+    function applyPipBox() {
+      const slotW = Math.max(1, stageSlot.clientWidth || 420);
+      const slotH = Math.max(1, stageSlot.clientHeight || 746);
+      if (camLayout === "duet") {
+        pipEl.style.left = "";
+        pipEl.style.top = "";
+        pipEl.style.right = "";
+        pipEl.style.bottom = "";
+        pipEl.style.width = "";
+        pipEl.style.height = "";
+        return {
+          boxW: Math.max(1, pipEl.clientWidth || slotW),
+          boxH: Math.max(1, pipEl.clientHeight || Math.round(slotH * 0.36)),
+        };
+      }
+      const minSide = Math.max(96, Math.min(slotW, slotH));
+      const minSize = Math.min(84, Math.floor(minSide * 0.5));
+      const maxSize = Math.max(minSize, Math.floor(minSide * 0.85));
+      const size = clamp(Math.round(pipNormSize * minSide), minSize, maxSize);
+      const maxLeft = Math.max(0, slotW - size);
+      const maxTop = Math.max(0, slotH - size);
+      const left = clamp(Math.round(pipNormX * maxLeft), 0, maxLeft);
+      const top = clamp(Math.round(pipNormY * maxTop), 0, maxTop);
+      pipEl.style.left = left + "px";
+      pipEl.style.top = top + "px";
+      pipEl.style.right = "auto";
+      pipEl.style.bottom = "auto";
+      pipEl.style.width = size + "px";
+      pipEl.style.height = size + "px";
+      return { boxW: size, boxH: size };
+    }
+
     function resizePip() {
       if (pipEl.hidden) return;
-      const boxW = Math.max(1, pipEl.clientWidth || 176);
+      const box = applyPipBox();
+      const boxW = box.boxW;
+      const boxH = box.boxH;
       const aspect = camVideo.videoWidth > 0 && camVideo.videoHeight > 0
         ? camVideo.videoWidth / camVideo.videoHeight
         : 4 / 3;
-      const isDuet = camLayout === "duet";
-      let boxH;
-      if (isDuet) {
-        pipEl.style.height = "";
-        boxH = Math.max(1, pipEl.clientHeight || Math.round((stageSlot.clientHeight || 480) * 0.36));
-      } else {
-        boxH = Math.max(1, Math.round(boxW / aspect));
-        pipEl.style.height = boxH + "px";
-      }
       let coverW = boxW;
       let coverH = boxH;
-      if (isDuet) {
-        if ((boxW / boxH) > aspect) {
-          coverW = boxW;
-          coverH = Math.max(1, Math.round(boxW / aspect));
-        } else {
-          coverH = boxH;
-          coverW = Math.max(1, Math.round(boxH * aspect));
-        }
+      if ((boxW / boxH) > aspect) {
+        coverW = boxW;
+        coverH = Math.max(1, Math.round(boxW / aspect));
+      } else {
+        coverH = boxH;
+        coverW = Math.max(1, Math.round(boxH * aspect));
       }
       camFrameCanvas.style.width = coverW + "px";
       camFrameCanvas.style.height = coverH + "px";
@@ -3181,6 +3338,7 @@
     }
 
     function postGesture(name) {
+      if (!gesturesEnabled) return;
       fetch("/gesture", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3273,8 +3431,30 @@
       return gestureRecognizerPromise;
     }
 
+    function bootstrapGestures(snapshot) {
+      if (gesturesBootstrapped || !snapshot || typeof snapshot.gestures !== "boolean") return;
+      gesturesBootstrapped = true;
+      gesturesEnabled = snapshot.gestures;
+    }
+
+    function setGesturesEnabled(enabled) {
+      gesturesBootstrapped = true;
+      gesturesEnabled = Boolean(enabled);
+      if (!gesturesEnabled) {
+        resetGestureHold();
+      } else if ((cameraRunning || cameraStarting) && !gestureRecognizer) {
+        ensureGestureRecognizer().catch(function (err) {
+          gestureError = err && err.message ? err.message : "Gestures unavailable";
+          wardrobeKey = "";
+          renderWardrobe();
+        });
+      }
+      wardrobeKey = "";
+      renderWardrobe();
+    }
+
     function trackGesture() {
-      if (!gestureRecognizer) return;
+      if (!gesturesEnabled || !gestureRecognizer) return;
       let result;
       try {
         result = gestureRecognizer.recognizeForVideo(camVideo, detectStamp);
@@ -3293,7 +3473,7 @@
       detectStamp = now > detectStamp ? now : detectStamp + 1;
       visionTick += 1;
       trackFace();
-      if (gestureRecognizer && visionTick % 4 === 0) trackGesture();
+      if (gesturesEnabled && gestureRecognizer && visionTick % 4 === 0) trackGesture();
       drawCamFrame();
     }
 
@@ -3326,10 +3506,12 @@
       wardrobeKey = "";
       renderWardrobe();
       try {
-        const gestureReady = ensureGestureRecognizer().catch(function (err) {
-          gestureError = err && err.message ? err.message : "Gestures unavailable";
-          return null;
-        });
+        const gestureReady = gesturesEnabled
+          ? ensureGestureRecognizer().catch(function (err) {
+              gestureError = err && err.message ? err.message : "Gestures unavailable";
+              return null;
+            })
+          : Promise.resolve(null);
         await ensureLandmarker();
         await gestureReady;
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -3491,8 +3673,7 @@
         body: JSON.stringify({ target: target, prop: prop, action: action }),
       });
       if (!response.ok) return;
-      state = await response.json();
-      stateAt = performance.now();
+      if (!adoptState(await response.json())) return;
       syncModels(state.heads || []);
       syncUserProps();
       wardrobeKey = "";
@@ -3510,8 +3691,7 @@
         });
         if (response.ok) {
           const next = await response.json();
-          state = next;
-          stateAt = performance.now();
+          if (!adoptState(next)) return;
           syncModels(state.heads || []);
           wardrobeKey = "";
           renderWardrobe();
@@ -3532,8 +3712,7 @@
         });
         if (!response.ok) return;
         const next = await response.json();
-        state = next;
-        stateAt = performance.now();
+        if (!adoptState(next)) return;
         syncModels(state.heads || []);
         wardrobeKey = "";
         renderWardrobe();
@@ -3575,6 +3754,7 @@
         camera: cameraRunning,
         starting: cameraStarting,
         camLayout: camLayout,
+        gesturesEnabled: gesturesEnabled,
         error: cameraError,
         gestureError: gestureError,
         you: propsFor("You"),
@@ -3603,6 +3783,24 @@
       });
       camRow.appendChild(cameraButton);
 
+      const gesturesBtn = document.createElement("button");
+      gesturesBtn.type = "button";
+      gesturesBtn.textContent = gesturesEnabled ? "Gestures On" : "Gestures Off";
+      gesturesBtn.setAttribute("aria-pressed", gesturesEnabled ? "true" : "false");
+      gesturesBtn.title = (gesturesEnabled && gestureError) || (gesturesEnabled
+        ? "Webcam hand-gesture recognition is enabled (click to turn off)"
+        : "Webcam hand-gesture recognition is off (click to turn on)");
+      gesturesBtn.addEventListener("click", function () { setGesturesEnabled(!gesturesEnabled); });
+      camRow.appendChild(gesturesBtn);
+
+      const pipModeBtn = document.createElement("button");
+      pipModeBtn.type = "button";
+      pipModeBtn.textContent = "Square PiP";
+      pipModeBtn.setAttribute("aria-pressed", camLayout === "pip" ? "true" : "false");
+      pipModeBtn.title = "Movable & resizable 1:1 square camera on top of the stage";
+      pipModeBtn.addEventListener("click", function () { setCamLayout("pip"); });
+      camRow.appendChild(pipModeBtn);
+
       const duetBtn = document.createElement("button");
       duetBtn.type = "button";
       duetBtn.textContent = "Duet Split";
@@ -3610,14 +3808,6 @@
       duetBtn.title = "Top 64% Chorus + bottom 36% mirrored camera";
       duetBtn.addEventListener("click", function () { setCamLayout("duet"); });
       camRow.appendChild(duetBtn);
-
-      const pipModeBtn = document.createElement("button");
-      pipModeBtn.type = "button";
-      pipModeBtn.textContent = "Floating PiP";
-      pipModeBtn.setAttribute("aria-pressed", camLayout === "pip" ? "true" : "false");
-      pipModeBtn.title = "Corner picture-in-picture camera card";
-      pipModeBtn.addEventListener("click", function () { setCamLayout("pip"); });
-      camRow.appendChild(pipModeBtn);
 
       const targetRow = makeStageSection("Target", null);
       targets.forEach(function (name) {
@@ -3741,16 +3931,156 @@
         if (!response.ok) return null;
         return response.json();
       }).then(function (next) {
-        if (!next) return;
-        state = next;
-        stateAt = performance.now();
+        if (!next || !adoptState(next)) return;
         syncPlace(state);
         wardrobeKey = "";
         renderWardrobe();
       });
     }
 
-    pipEl.addEventListener("click", function () { selectTarget("You"); });
+    let pipGesture = null;
+
+    pipEl.addEventListener("pointerdown", function (event) {
+      if (event.button !== undefined && event.button !== 0) return;
+      event.stopPropagation();
+      if (camLayout === "duet") {
+        selectTarget("You");
+        return;
+      }
+      const handle = event.target && event.target.closest ? event.target.closest(".pip-resize") : null;
+      const corner = handle ? handle.getAttribute("data-corner") : "";
+      const slotW = Math.max(1, stageSlot.clientWidth || 420);
+      const slotH = Math.max(1, stageSlot.clientHeight || 746);
+      const startSize = Math.max(1, pipEl.offsetWidth || 160);
+      const startLeft = pipEl.offsetLeft;
+      const startTop = pipEl.offsetTop;
+      pipGesture = {
+        pointerId: event.pointerId,
+        mode: corner ? "resize" : "move",
+        corner: corner,
+        startX: event.clientX,
+        startY: event.clientY,
+        startLeft: startLeft,
+        startTop: startTop,
+        startSize: startSize,
+        slotW: slotW,
+        slotH: slotH,
+        moved: false,
+      };
+      if (corner) pipEl.classList.add("resizing");
+      try {
+        pipEl.setPointerCapture(event.pointerId);
+      } catch (err) {
+        // Synthetic pointer events may not have an active pointerId.
+      }
+      event.preventDefault();
+    });
+
+    pipEl.addEventListener("pointermove", function (event) {
+      if (!pipGesture || event.pointerId !== pipGesture.pointerId) return;
+      const dx = event.clientX - pipGesture.startX;
+      const dy = event.clientY - pipGesture.startY;
+      if (!pipGesture.moved && Math.hypot(dx, dy) > 3) {
+        pipGesture.moved = true;
+        if (pipGesture.mode === "move") pipEl.classList.add("dragging");
+      }
+      if (!pipGesture.moved) return;
+
+      const slotW = Math.max(1, stageSlot.clientWidth || pipGesture.slotW);
+      const slotH = Math.max(1, stageSlot.clientHeight || pipGesture.slotH);
+      const minSide = Math.max(96, Math.min(slotW, slotH));
+      const minSize = Math.min(84, Math.floor(minSide * 0.5));
+      const capSize = Math.max(minSize, Math.floor(minSide * 0.85));
+
+      if (pipGesture.mode === "move") {
+        const size = pipGesture.startSize;
+        const maxLeft = Math.max(0, slotW - size);
+        const maxTop = Math.max(0, slotH - size);
+        const nextLeft = clamp(Math.round(pipGesture.startLeft + dx), 0, maxLeft);
+        const nextTop = clamp(Math.round(pipGesture.startTop + dy), 0, maxTop);
+        pipNormX = maxLeft > 0 ? nextLeft / maxLeft : 0;
+        pipNormY = maxTop > 0 ? nextTop / maxTop : 0;
+        pipEl.style.left = nextLeft + "px";
+        pipEl.style.top = nextTop + "px";
+      } else {
+        const c = pipGesture.corner;
+        const startRight = pipGesture.startLeft + pipGesture.startSize;
+        const startBottom = pipGesture.startTop + pipGesture.startSize;
+        let delta = 0;
+        let maxAllowed = capSize;
+        if (c === "se") {
+          delta = Math.round((dx + dy) * 0.5);
+          maxAllowed = Math.min(capSize, slotW - pipGesture.startLeft, slotH - pipGesture.startTop);
+        } else if (c === "sw") {
+          delta = Math.round((-dx + dy) * 0.5);
+          maxAllowed = Math.min(capSize, startRight, slotH - pipGesture.startTop);
+        } else if (c === "ne") {
+          delta = Math.round((dx - dy) * 0.5);
+          maxAllowed = Math.min(capSize, slotW - pipGesture.startLeft, startBottom);
+        } else if (c === "nw") {
+          delta = Math.round((-dx - dy) * 0.5);
+          maxAllowed = Math.min(capSize, startRight, startBottom);
+        }
+        maxAllowed = Math.max(minSize, maxAllowed);
+        const nextSize = clamp(pipGesture.startSize + delta, minSize, maxAllowed);
+        const nextLeft = (c === "sw" || c === "nw") ? (startRight - nextSize) : pipGesture.startLeft;
+        const nextTop = (c === "ne" || c === "nw") ? (startBottom - nextSize) : pipGesture.startTop;
+        const maxLeft = Math.max(0, slotW - nextSize);
+        const maxTop = Math.max(0, slotH - nextSize);
+        pipNormSize = nextSize / minSide;
+        pipNormX = maxLeft > 0 ? clamp(nextLeft / maxLeft, 0, 1) : 0;
+        pipNormY = maxTop > 0 ? clamp(nextTop / maxTop, 0, 1) : 0;
+        resizePip();
+      }
+    });
+
+    function finishPipGesture(event) {
+      if (!pipGesture || (event && event.pointerId !== pipGesture.pointerId)) return;
+      const wasTap = !pipGesture.moved && pipGesture.mode === "move";
+      const didChange = pipGesture.moved;
+      const pid = pipGesture.pointerId;
+      pipGesture = null;
+      pipEl.classList.remove("dragging");
+      pipEl.classList.remove("resizing");
+      try {
+        if (pipEl.hasPointerCapture && pipEl.hasPointerCapture(pid)) {
+          pipEl.releasePointerCapture(pid);
+        }
+      } catch (err) {
+        // Ignore release errors.
+      }
+      if (didChange) savePipBox();
+      if (wasTap) selectTarget("You");
+    }
+
+    pipEl.addEventListener("pointerup", finishPipGesture);
+    pipEl.addEventListener("pointercancel", finishPipGesture);
+
+    pipEl.addEventListener("wheel", function (event) {
+      if (camLayout === "duet") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const slotW = Math.max(1, stageSlot.clientWidth || 420);
+      const slotH = Math.max(1, stageSlot.clientHeight || 746);
+      const minSide = Math.max(96, Math.min(slotW, slotH));
+      const minSize = Math.min(84, Math.floor(minSide * 0.5));
+      const capSize = Math.max(minSize, Math.floor(minSide * 0.85));
+      const curSize = Math.max(1, pipEl.offsetWidth || 160);
+      const centerX = pipEl.offsetLeft + curSize * 0.5;
+      const centerY = pipEl.offsetTop + curSize * 0.5;
+      const factor = event.deltaY < 0 ? 1.06 : 0.94;
+      const nextSize = clamp(Math.round(curSize * factor), minSize, capSize);
+      const maxLeft = Math.max(0, slotW - nextSize);
+      const maxTop = Math.max(0, slotH - nextSize);
+      const nextLeft = clamp(Math.round(centerX - nextSize * 0.5), 0, maxLeft);
+      const nextTop = clamp(Math.round(centerY - nextSize * 0.5), 0, maxTop);
+      pipNormSize = nextSize / minSide;
+      pipNormX = maxLeft > 0 ? nextLeft / maxLeft : 0;
+      pipNormY = maxTop > 0 ? nextTop / maxTop : 0;
+      resizePip();
+      savePipBox();
+    }, { passive: false });
+
     camVideo.addEventListener("loadedmetadata", resizePip);
 
     const clock = new THREE.Clock();
@@ -3913,10 +4243,10 @@
         });
         if (!response.ok) return;
         const next = await response.json();
-        state = next;
-        stateAt = performance.now();
+        if (!adoptState(next)) return;
         renderChatPanel(state);
         renderMicBar(state);
+        renderPause(state);
         renderNotes(state);
         syncModels(state.heads || []);
         syncUserProps();
@@ -3937,6 +4267,25 @@
 
     btnHush.addEventListener("click", function () {
       postChatAction("/chat/hush", {});
+    });
+
+    function renderPause(snapshot) {
+      const paused = pausedNow(snapshot);
+      btnPause.setAttribute("aria-pressed", paused ? "true" : "false");
+      btnPause.textContent = paused ? "Resume" : "Pause";
+    }
+
+    btnPause.addEventListener("click", function () {
+      if (pauseBusy) return;
+      const hold = !pausedNow(state);
+      pauseBusy = true;
+      pauseHold = hold;
+      renderPause(state);
+      postChatAction("/chat/pause", { hold: hold }).finally(function () {
+        pauseBusy = false;
+        pauseHold = null;
+        renderPause(state);
+      });
     });
 
     btnNewChat.addEventListener("click", function () {
@@ -3962,8 +4311,8 @@
 
       btnPtt.setAttribute("aria-pressed", isHolding ? "true" : "false");
       btnPtt.classList.toggle("holding", isHolding);
-      pttLabel.textContent = isHolding ? "● Recording…" : "Hold to Talk";
-      pttSub.textContent = isHolding ? "Release to send" : "(Space)";
+      pttLabel.textContent = isHolding ? "Listening…" : "Hold to Talk";
+      pttSub.textContent = isHolding ? "Release to mute" : "(Space)";
 
       if (mic.error) {
         micHintEl.hidden = false;
@@ -4043,7 +4392,8 @@
       postChatAction("/chat/select", { chat_id: chatSelect.value });
     });
 
-    let recIncludeMic = false;
+    let recIncludeMic = true;
+    let recVideoLeadMs = 0;
     let recCaptionsOn = true;
     let recCountdownOn = true;
     let recCountdownTimer = 0;
@@ -4121,7 +4471,7 @@
     }
 
     function liveCaption(now) {
-      const elapsed = (now - stateAt) / 1000;
+      const elapsed = stageElapsed(now);
       const words = state.captions || [];
       if (!words.length) return null;
       const active = activeCaptionWord(words, elapsed);
@@ -4202,7 +4552,7 @@
       const scaleX = outW / domW;
       const scaleY = chorusH / domH;
       const heads = state.heads || [];
-      slots.forEach(function (slot, idx) {
+      if (state.debug) slots.forEach(function (slot, idx) {
         if (idx >= heads.length || slot.plate.hidden) return;
         const px = parseFloat(slot.plate.style.left || "0") * scaleX;
         const py = parseFloat(slot.plate.style.top || "0") * scaleY;
@@ -4266,30 +4616,47 @@
           compositorCtx.restore();
         } else {
           const slotW = Math.max(1, stageSlot.clientWidth || 1);
-          const slotScale = outW / slotW;
-          const cardW = Math.round((pipEl.clientWidth || 176) * slotScale);
-          const cardH = Math.round(cardW / camAspect);
-          const cardX = outW - cardW - Math.round(14 * slotScale);
-          const cardY = outH - cardH - Math.round(14 * slotScale);
+          const slotH = Math.max(1, stageSlot.clientHeight || 1);
+          const scaleX = outW / slotW;
+          const scaleY = outH / slotH;
+          const avgScale = (scaleX + scaleY) * 0.5;
+          const domSize = Math.max(1, pipEl.offsetWidth || pipEl.clientWidth || 160);
+          const cardSize = Math.round(domSize * avgScale);
+          const cardX = clamp(Math.round(pipEl.offsetLeft * scaleX), 0, Math.max(0, outW - cardSize));
+          const cardY = clamp(Math.round(pipEl.offsetTop * scaleY), 0, Math.max(0, outH - cardSize));
+          const radius = Math.round(16 * avgScale);
+          let cW = cardSize;
+          let cH = cardSize;
+          if (1 > camAspect) {
+            cW = cardSize;
+            cH = Math.round(cardSize / camAspect);
+          } else {
+            cH = cardSize;
+            cW = Math.round(cardSize * camAspect);
+          }
+          const drawX = Math.round(cardX + (cardSize - cW) / 2);
+          const drawY = Math.round(cardY + (cardSize - cH) / 2);
           compositorCtx.save();
-          drawRoundedRectPath(compositorCtx, cardX, cardY, cardW, cardH, Math.round(14 * slotScale));
+          drawRoundedRectPath(compositorCtx, cardX, cardY, cardSize, cardSize, radius);
           compositorCtx.clip();
-          compositorCtx.translate(cardX * 2 + cardW, 0);
+          compositorCtx.translate(cardX * 2 + cardSize, 0);
           compositorCtx.scale(-1, 1);
-          compositorCtx.drawImage(camFrameCanvas, cardX, cardY, cardW, cardH);
+          compositorCtx.drawImage(camFrameCanvas, drawX, drawY, cW, cH);
           if (arCanvas.width > 0 && arCanvas.height > 0) {
-            compositorCtx.drawImage(arCanvas, cardX, cardY, cardW, cardH);
+            compositorCtx.drawImage(arCanvas, drawX, drawY, cW, cH);
           }
           compositorCtx.restore();
           compositorCtx.save();
-          drawRoundedRectPath(compositorCtx, cardX, cardY, cardW, cardH, Math.round(14 * slotScale));
-          compositorCtx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+          drawRoundedRectPath(compositorCtx, cardX, cardY, cardSize, cardSize, radius);
+          compositorCtx.strokeStyle = "rgba(255, 255, 255, 0.24)";
           compositorCtx.lineWidth = 3;
           compositorCtx.stroke();
           compositorCtx.font = "600 24px -apple-system, BlinkMacSystemFont, sans-serif";
           compositorCtx.textAlign = "center";
           compositorCtx.fillStyle = "#ffffff";
-          compositorCtx.fillText("You", cardX + cardW / 2, cardY + cardH - 14);
+          compositorCtx.shadowColor = "rgba(0,0,0,0.85)";
+          compositorCtx.shadowBlur = 5;
+          compositorCtx.fillText("You", cardX + cardSize / 2, cardY + cardSize - 14);
           compositorCtx.restore();
         }
       }
@@ -4432,6 +4799,7 @@
       } catch (_err) {
         return;
       }
+      const armDone = performance.now();
 
       try {
         // Prime first frame onto compositor before starting stream capture.
@@ -4448,6 +4816,14 @@
         recMediaRecorder = new MediaRecorder(recStream, opts);
         recMediaRecorder.ondataavailable = function (ev) {
           if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
+        };
+        recMediaRecorder.onstart = function () {
+          recVideoLeadMs = Math.max(0, performance.now() - armDone);
+          fetch("/record/video-start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lead_ms: recVideoLeadMs }),
+          }).catch(function () {});
         };
         recMediaRecorder.onstop = finalizeRecordingUpload;
         recMediaActive = true;
@@ -4484,7 +4860,8 @@
       recSaving = true;
       updateRecButtonUI();
       try {
-        const resp = await fetch("/record/finish?mime=" + encodeURIComponent(recMimeType || "video/webm"), {
+        const leadQuery = "&lead_ms=" + encodeURIComponent(String(Math.round(recVideoLeadMs)));
+        const resp = await fetch("/record/finish?mime=" + encodeURIComponent(recMimeType || "video/webm") + leadQuery, {
           method: "POST",
           headers: { "Content-Type": recMimeType || "video/webm" },
           body: blob,
@@ -4617,12 +4994,15 @@
             slots.forEach(function (slot) { slot.url = ""; slot.serverMotionToken = 0; });
             fitted = false;
           }
-          if (next.boot_id) lastBootId = next.boot_id;
           pollFailures = 0;
           connPill.classList.remove("offline");
           connLabel.textContent = "Live";
-          state = next;
-          stateAt = performance.now();
+          if (!adoptState(next)) {
+            window.setTimeout(poll, 50);
+            return;
+          }
+          if (next.boot_id) lastBootId = next.boot_id;
+          bootstrapGestures(state);
           syncModels(state.heads || []);
           syncOrderedMotions(state.heads || []);
           syncPlace(state);
@@ -4641,6 +5021,7 @@
       renderStageCaption(state);
       renderChatPanel(state);
       renderMicBar(state);
+      renderPause(state);
       syncUserProps();
       renderWardrobe();
       maybeAutostartCamera();

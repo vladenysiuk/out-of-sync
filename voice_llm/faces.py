@@ -114,6 +114,16 @@ _PLACE_TYPES = {
     ".webp": "image/webp",
 }
 
+
+def _optional_lead_ms(raw: object) -> float | None:
+    """Parse a video-lead millisecond value, or None when it is missing or invalid."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
 # id, button label, filename under voice_llm/places.
 # Add a row after dropping a wide photo in that folder. The tool only offers files that exist.
 # These five are CC0 on Wikimedia Commons.
@@ -135,7 +145,6 @@ MOTION_CATALOG: tuple[tuple[str, str, str], ...] = (
     ("walk", "Walk", "walk.vrma"),
     ("dance", "Dance", "dance.vrma"),
     ("show", "Show", "VRMA_01.vrma"),
-    ("wave", "Wave", "VRMA_02.vrma"),
     ("peace", "Peace", "VRMA_03.vrma"),
     ("shoot", "Shoot", "VRMA_04.vrma"),
     ("spin", "Spin", "VRMA_05.vrma"),
@@ -184,6 +193,19 @@ def _write_http_body(wfile: object, body: bytes) -> None:
 
 def _page_bytes() -> bytes:
     return Path(__file__).with_name("stage.html").read_bytes()
+
+
+def _pause_hold(body: bytes) -> bool | None:
+    """Desired pause state from a ``/chat/pause`` body. None means toggle."""
+    if not body or not body.strip():
+        return None
+    try:
+        payload = json.loads(body.decode() or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or "hold" not in payload:
+        return None
+    return bool(payload["hold"])
 
 
 def _vrm_cache_dir(override: Path | None = None) -> Path:
@@ -610,6 +632,31 @@ class _Head:
             self.timeline = []
 
 
+class _CueTimer:
+    """A mouth cue waiting on the stage clock. Wall timers suspend while paused."""
+
+    def __init__(self, deadline: float, fn: Callable[[], None]) -> None:
+        self.deadline = deadline
+        self.fn = fn
+        self.timer: Timer | None = None
+
+    def arm(self, delay: float, on_fire: Callable[["_CueTimer"], None]) -> None:
+        self.suspend()
+        timer = Timer(max(0.0, delay), lambda: on_fire(self))
+        timer.daemon = True
+        self.timer = timer
+        timer.start()
+
+    def suspend(self) -> None:
+        timer = self.timer
+        self.timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def cancel(self) -> None:
+        self.suspend()
+
+
 class FaceStage:
     """Local 3D VRM chorus stage. ``/state`` is the live snapshot."""
 
@@ -626,7 +673,10 @@ class FaceStage:
         chat_dir: Path | None = None,
         recordings_dir: Path | None = None,
         camera: bool = False,
+        gestures: bool = False,
+        place: str = STUDIO_PLACE,
         show_notes: bool = True,
+        debug: bool = False,
         port: int = 0,
         persist_custom_vrm: bool = False,
     ) -> None:
@@ -646,8 +696,10 @@ class FaceStage:
             for prop in worn:
                 if prop not in user_props:
                     user_props.append(prop)
+        opening_place = canonical_place(place)
         self.sockets = sockets
         self._camera = bool(camera)
+        self._gestures = bool(gestures)
         self._user_props = user_props
         self._storage: list[str] = []
         self._custom: dict[str, PropSpec] = {}
@@ -674,12 +726,18 @@ class FaceStage:
             )
         self._lock = Lock()
         self._motion_seq = 0
-        self._timers: list[Timer] = []
+        self._timers: list[_CueTimer] = []
         self._closed = False
+        self._mixer: Any = None
+        self._paused = False
+        self._pause_gen = 0
+        self._clock_shift = 0.0
+        self._frozen_now: float | None = None
         self._listening = False
         self._huddling = False
         self._show_notes = bool(show_notes)
-        self._place = STUDIO_PLACE
+        self._debug = bool(debug)
+        self._place = opening_place
         self._notes: deque[tuple[str, str, str, float]] = deque(maxlen=6)
         self._captions: list[_CaptionWord] = []
         self._user_text: str | None = None
@@ -704,7 +762,80 @@ class FaceStage:
 
     def bind_mixer(self, mixer: Any) -> None:
         """Attach ``VoiceMixer`` so recorded MP4 clips include stereo Chorus audio."""
+        with self._lock:
+            self._mixer = mixer
         self._recorder.bind(mixer=mixer)
+
+    @property
+    def paused(self) -> bool:
+        """True while mouths, captions, and bound mixer output are held."""
+        with self._lock:
+            return self._paused
+
+    def pause_show(self) -> None:
+        """Freeze the performance clock, mouth cues, and bound mixer."""
+        with self._lock:
+            if not self._paused:
+                self._frozen_now = time.monotonic() - self._clock_shift
+                self._paused = True
+                for cue in self._timers:
+                    cue.suspend()
+            mixer = self._mixer
+            if mixer is not None:
+                mixer.pause()
+
+    def resume_show(self) -> None:
+        """Continue the performance from the sample and viseme pause froze."""
+        with self._lock:
+            if not self._paused:
+                mixer = self._mixer
+                due: list[_CueTimer] = []
+            else:
+                mixer = None
+                due = self._lift_pause_locked(restart_timers=True)
+        if mixer is not None and getattr(mixer, "paused", False):
+            mixer.resume()
+        for cue in due:
+            cue.fn()
+
+    def _clock_now_locked(self) -> float:
+        """Monotonic performance time. It does not advance while paused."""
+        if self._paused and self._frozen_now is not None:
+            return self._frozen_now
+        return time.monotonic() - self._clock_shift
+
+    def _lift_pause_locked(self, *, restart_timers: bool) -> list[_CueTimer]:
+        """Clear a pause. Caller holds ``_lock``. Due cues are returned, not run."""
+        due: list[_CueTimer] = []
+        if self._paused:
+            frozen = self._frozen_now
+            if frozen is None:
+                frozen = time.monotonic() - self._clock_shift
+            self._clock_shift = time.monotonic() - frozen
+            self._paused = False
+            self._frozen_now = None
+        mixer = self._mixer
+        if mixer is not None and getattr(mixer, "paused", False):
+            mixer.resume()
+        if not restart_timers:
+            return due
+        now = self._clock_now_locked()
+        pending: list[_CueTimer] = []
+        for cue in self._timers:
+            if cue.deadline <= now + 1e-4:
+                due.append(cue)
+            else:
+                pending.append(cue)
+                cue.arm(cue.deadline - now, self._on_cue)
+        self._timers = pending
+        return due
+
+    def _on_cue(self, cue: _CueTimer) -> None:
+        with self._lock:
+            if self._closed or self._paused or cue not in self._timers:
+                return
+            self._timers = [item for item in self._timers if item is not cue]
+        cue.fn()
 
     def bind_mic(self, controller: Any) -> None:
         """Attach a runtime ``MicController`` for browser mic & Hold-to-Talk controls."""
@@ -758,8 +889,8 @@ class FaceStage:
         """JSON-ready heads, VRM routes, 3D sockets, and prop names."""
         self._sync_bound_chunks()
         sockets = self.sockets.as_dict()
-        now = time.monotonic()
         with self._lock:
+            now = self._clock_now_locked()
             heads = []
             for index, head in enumerate(self._heads):
                 timeline = [event for event in (head.timeline or []) if event.end > now]
@@ -810,10 +941,13 @@ class FaceStage:
                     }
                 )
             listening = self._listening
+            paused = self._paused
+            pause_gen = self._pause_gen
             huddling = self._huddling
             user_text = self._user_text
             you_props = list(self._user_props)
             camera = self._camera
+            gestures = self._gestures
             custom_props = {name: spec.as_dict() for name, spec in self._custom.items()}
             storage = list(self._storage)
             place_id = self._place
@@ -832,11 +966,15 @@ class FaceStage:
             "heads": heads,
             "now": time.time(),
             "listening": listening,
+            "paused": paused,
+            "pause_gen": pause_gen,
+            "debug": self._debug,
             "huddling": huddling,
             "notes": notes,
             "user_text": user_text,
             "you": {"name": "You", "props": you_props, "sockets": sockets},
             "camera": camera,
+            "gestures": gestures,
             "prop_catalog": {"hats": list(HAT_NAMES), "eyewear": list(EYEWEAR_NAMES)},
             "prop_models": prop_model_urls(),
             "motions": motion_catalog(),
@@ -872,12 +1010,12 @@ class FaceStage:
         if not cleaned:
             return
         with self._lock:
-            self._notes.append((sender, target, cleaned, time.monotonic()))
+            self._notes.append((sender, target, cleaned, self._clock_now_locked()))
 
     def reset_head(self, name: str) -> None:
         """Cancel pending mouth cues on ``name`` alone and return that head to rest."""
-        now = time.monotonic()
         with self._lock:
+            now = self._clock_now_locked()
             head = self._head(name)
             if head is None:
                 return
@@ -890,8 +1028,9 @@ class FaceStage:
 
     def reset_heads(self) -> None:
         """Cancel pending mouth cues and immediately return all heads to rest."""
-        now = time.monotonic()
         with self._lock:
+            self._lift_pause_locked(restart_timers=False)
+            now = self._clock_now_locked()
             timers = self._timers
             self._timers = []
             for head in self._heads:
@@ -970,6 +1109,8 @@ class FaceStage:
             return self._handle_chat_send(body)
         if clean == "/chat/hush":
             return self._handle_chat_hush()
+        if clean == "/chat/pause":
+            return self._handle_chat_pause(body)
         if clean == "/chat/new":
             return self._handle_chat_new()
         if clean == "/chat/select":
@@ -982,13 +1123,18 @@ class FaceStage:
             return self._handle_mic_ptt(body)
         if clean == "/record/start":
             return self._handle_record_start(body)
+        if clean == "/record/video-start":
+            return self._handle_record_video_start(body)
         if clean == "/record/cancel":
             self._recorder.cancel()
             return 200, "application/json", json.dumps(self.snapshot()).encode()
         if clean == "/record/finish":
             qs = parse_qs(parsed_url.query)
             mime = (qs.get("mime") or [content_type or "video/webm"])[0]
-            return self._handle_record_finish(body, mime)
+            lead_ms = _optional_lead_ms((qs.get("lead_ms") or [None])[0])
+            if lead_ms is None and (qs.get("lead_ms") or [None])[0] not in (None, ""):
+                return 400, "application/json", json.dumps({"error": "lead_ms must be a number"}).encode()
+            return self._handle_record_finish(body, mime, lead_ms=lead_ms)
         if clean == "/record/delete":
             return self._handle_record_delete(body)
         model_upload = _MODEL_UPLOAD_RE.match(clean)
@@ -1091,6 +1237,42 @@ class FaceStage:
         callback = self.on_chat
         if callback is not None:
             callback("hush", "")
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_chat_pause(self, body: bytes = b"") -> tuple[int, str, bytes]:
+        """Hold or continue the singers from the same sample.
+
+        ``{"hold": true}`` pauses and ``{"hold": false}`` resumes. An empty
+        body still toggles. Each request gets a generation so an older pause
+        event cannot freeze the show after a newer resume.
+        """
+        hold = _pause_hold(body)
+        due: list[_CueTimer] = []
+        with self._lock:
+            target = (not self._paused) if hold is None else hold
+            self._pause_gen += 1
+            gen = self._pause_gen
+            if target:
+                if not self._paused:
+                    self._frozen_now = time.monotonic() - self._clock_shift
+                    self._paused = True
+                    for cue in self._timers:
+                        cue.suspend()
+                mixer = self._mixer
+                if mixer is not None:
+                    mixer.pause()
+            elif self._paused:
+                due = self._lift_pause_locked(restart_timers=True)
+            else:
+                mixer = self._mixer
+                if mixer is not None and getattr(mixer, "paused", False):
+                    mixer.resume()
+            callback = self.on_chat
+            flag = "1" if self._paused else "0"
+        for cue in due:
+            cue.fn()
+        if callback is not None:
+            callback("pause", f"{gen}:{flag}")
         return 200, "application/json", json.dumps(self.snapshot()).encode()
 
     def _handle_chat_new(self) -> tuple[int, str, bytes]:
@@ -1247,13 +1429,41 @@ class FaceStage:
             if not isinstance(parsed, dict):
                 return 400, "application/json", json.dumps({"error": "record start body must be an object"}).encode()
             payload = parsed
-        include_mic = bool(payload.get("include_mic", False))
+        if "include_mic" in payload:
+            include_mic = bool(payload.get("include_mic"))
+        else:
+            include_mic = True
         self._recorder.start(include_mic=include_mic)
         return 200, "application/json", json.dumps(self.snapshot()).encode()
 
-    def _handle_record_finish(self, body: bytes, mime_type: str) -> tuple[int, str, bytes]:
+    def _handle_record_video_start(self, body: bytes) -> tuple[int, str, bytes]:
+        payload: dict = {}
+        if body.strip():
+            try:
+                parsed = json.loads(body.decode())
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return 400, "application/json", json.dumps({"error": "invalid JSON"}).encode()
+            if not isinstance(parsed, dict):
+                return 400, "application/json", json.dumps({"error": "video start body must be an object"}).encode()
+            payload = parsed
+        if "lead_ms" in payload:
+            lead_ms = _optional_lead_ms(payload.get("lead_ms"))
+            if lead_ms is None:
+                return 400, "application/json", json.dumps({"error": "lead_ms must be a number"}).encode()
+        else:
+            lead_ms = 0.0
+        self._recorder.note_video_lead(lead_ms)
+        return 200, "application/json", json.dumps(self.snapshot()).encode()
+
+    def _handle_record_finish(
+        self,
+        body: bytes,
+        mime_type: str,
+        *,
+        lead_ms: float | None = None,
+    ) -> tuple[int, str, bytes]:
         try:
-            info = self._recorder.finish(body, mime_type=mime_type)
+            info = self._recorder.finish(body, mime_type=mime_type, lead_ms=lead_ms)
         except ValueError as exc:
             return 400, "application/json", json.dumps({"error": str(exc)}).encode()
         except RuntimeError as exc:
@@ -1495,12 +1705,12 @@ class FaceStage:
         """Queue mouth events on a monotonic clock.
 
         Each event is ``(cue, delay, duration)`` or ``(cue, delay, duration, weight)``.
-        ``delay`` is seconds from now.
+        ``delay`` is seconds from now on the performance clock.
         """
-        now = time.monotonic()
         with self._lock:
             if self._closed:
                 return
+            now = self._clock_now_locked()
             head = self._head(name)
             if head is None:
                 return
@@ -1545,19 +1755,19 @@ class FaceStage:
             tokens.append((token, max(0.0, float(onset))))
         if not tokens:
             return
-        base = time.monotonic() + float(delay)
         clip_end = max(float(duration), tokens[-1][1] + 0.05)
-        scheduled: list[_CaptionWord] = []
-        for index, (token, onset) in enumerate(tokens):
-            if index + 1 < len(tokens):
-                end_at = max(onset + 0.05, min(clip_end, tokens[index + 1][1]))
-            else:
-                end_at = max(onset + 0.05, clip_end)
-            scheduled.append(_CaptionWord(name, token, base + onset, base + end_at))
-        now = time.monotonic()
         with self._lock:
             if self._closed:
                 return
+            now = self._clock_now_locked()
+            base = now + float(delay)
+            scheduled: list[_CaptionWord] = []
+            for index, (token, onset) in enumerate(tokens):
+                if index + 1 < len(tokens):
+                    end_at = max(onset + 0.05, min(clip_end, tokens[index + 1][1]))
+                else:
+                    end_at = max(onset + 0.05, clip_end)
+                scheduled.append(_CaptionWord(name, token, base + onset, base + end_at))
             kept = [word for word in self._captions if word.end >= now - 2.8]
             kept.extend(scheduled)
             kept.sort(key=lambda word: (word.start, word.speaker))
@@ -1856,26 +2066,17 @@ class FaceStage:
             head.singing = False
 
     def _arm(self, delay: float, fn) -> None:
-        if delay <= 0:
-            fn()
-            return
-        holder: list[Timer] = []
-
-        def fire() -> None:
-            try:
-                with self._lock:
-                    if self._closed:
-                        return
-                fn()
-            finally:
-                with self._lock:
-                    self._timers = [item for item in self._timers if item is not holder[0]]
-
-        timer = Timer(delay, fire)
-        timer.daemon = True
-        holder.append(timer)
         with self._lock:
             if self._closed:
                 return
-            self._timers.append(timer)
-        timer.start()
+            now = self._clock_now_locked()
+            if delay <= 0 and not self._paused:
+                fire_now = True
+            else:
+                fire_now = False
+                cue = _CueTimer(now + max(0.0, delay), fn)
+                self._timers.append(cue)
+                if not self._paused:
+                    cue.arm(max(0.0, delay), self._on_cue)
+        if fire_now:
+            fn()

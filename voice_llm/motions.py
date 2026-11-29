@@ -55,7 +55,7 @@ def motion_prompt() -> str:
         "You can play a body motion with a silent tag in your spoken line. "
         f"Motions you can play: {listed}. rest stops the motion and stands still. "
         "nyancat sends a cat flying across the screen and leaves the body pose alone. "
-        "Use a motion often whenever the moment fits: wave or peace for a greeting, "
+        "Use a motion often whenever the moment fits: peace for a greeting, "
         "shoot for a joke or a point, spin or pose for a flourish, squat for effort or exercise, "
         "dance while a song or a celebration is going, walk when someone arrives or leaves, "
         "idle while you are listening or waiting, and rest when the bit is over. "

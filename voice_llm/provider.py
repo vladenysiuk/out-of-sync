@@ -33,6 +33,10 @@ class Provider:
     # gpt-4.1 and the Cheaper Inference gateway take max_tokens.
     # OpenAI gpt-5, gpt-6, and o-series reject it.
     token_param: str = "max_tokens"
+    # Director calls set this so a reasoning model answers with JSON immediately.
+    # Singers leave it unset. OpenAI gpt-5, gpt-6, and o-series reject "none";
+    # those directors use "low". A gateway that rejects the field is retried without it.
+    reasoning_effort: str | None = None
     fallback: Provider | None = field(default=None, repr=False)
 
     def request_kwargs(self) -> dict:
@@ -48,6 +52,8 @@ class Provider:
         kwargs = self.request_kwargs()
         if max_tokens is not None:
             kwargs[self.token_param] = max_tokens
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
         return kwargs
 
 
@@ -106,6 +112,17 @@ def _openai_token_param(model: str) -> str:
     return "max_tokens"
 
 
+def director_reasoning_effort(profile: str, model: str) -> str:
+    """Lowest reasoning setting a director call can send to this model.
+
+    ``none`` asks a gateway to answer immediately. OpenAI gpt-5, gpt-6, and
+    o-series reject that value; ``low`` is the floor they accept.
+    """
+    if profile == "openai" and _openai_token_param(model) == "max_completion_tokens":
+        return "low"
+    return "none"
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     """Built-in endpoint: env var for the key, default URL, and default models."""
@@ -142,15 +159,25 @@ def profile_of(provider: Provider) -> str:
     return provider.name
 
 
-def make_provider(name: str, api_key: str, *, model: str, base_url: str) -> Provider:
+def make_provider(
+    name: str,
+    api_key: str,
+    *,
+    model: str,
+    base_url: str,
+    reasoning_effort: str | None = None,
+) -> Provider:
     """Build the named profile. ``name`` is ``cheaper`` or ``openai``."""
     spec = SPECS.get(name)
     if spec is None:
         known = ", ".join(sorted(SPECS))
         raise ValueError(f"unknown provider {name!r}. Known providers: {known}.")
     if spec.kind == "cheaper":
-        return cheaper_inference(api_key, model=model, base_url=base_url)
-    return openai_api(api_key, model=model, base_url=base_url)
+        provider = cheaper_inference(api_key, model=model, base_url=base_url)
+    else:
+        provider = openai_api(api_key, model=model, base_url=base_url)
+    provider.reasoning_effort = reasoning_effort
+    return provider
 
 
 def load_api_key(path: str | Path = "hosts.env", name: str = "API_CHEAPER_INFERENCE") -> str:

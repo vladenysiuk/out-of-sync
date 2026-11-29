@@ -12,6 +12,10 @@ max_turns = 10
 # Which system prompt to use: a name from [system_prompts], or a path to a text file.
 system_prompt = "chat"
 
+# Name plates and backstage [note] lines stay hidden unless this is true,
+# or you pass --debug.
+debug = false
+
 [providers.cheaper]
 model = "gpt-6.2-sol"
 director_model = "gpt-6.2-sol"
@@ -38,8 +42,10 @@ show_notes = true
 [stage]
 enabled = true
 port = 7860
-# Open the webcam mirror so hats and glasses can sit on your face.
-# camera = true
+# Open on Cambridge River with the webcam mirror on and hand gestures off.
+camera = true
+gestures = false
+place = "cambridge_river"
 # Optional VRM roster. A catalog name, a local .vrm path, or a URL.
 # Catalog: vita, shibu, shino, victoria, vivi, fumiriya, darkness, sample_a, sample_b, sample_c.
 # Omitted names cycle through vita, shibu, shino.

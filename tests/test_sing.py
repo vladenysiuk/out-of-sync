@@ -152,6 +152,28 @@ def test_voice_mixer_stitches_gaplessly_and_pans_three_simultaneous_voices():
     assert mixer_48k.queued_seconds("Ada") == pytest.approx(0.10, abs=0.005)
 
 
+def test_pause_holds_the_sample_and_resume_continues():
+    mixer = VoiceMixer(["Ada"], sample_rate=1000, open_stream=False)
+    samples = np.linspace(0.2, 0.8, 1000, dtype=np.float32)
+    mixer.enqueue("Ada", samples)
+    first = mixer.mix_block(100)
+    clock = mixer.frame_clock
+    queued = mixer.queued_seconds("Ada")
+    mixer.pause()
+    assert mixer.paused is True
+    assert mixer.is_playing() is True
+    held = mixer.mix_block(250)
+    assert np.all(held == 0.0)
+    assert mixer.frame_clock == clock
+    assert mixer.queued_seconds("Ada") == pytest.approx(queued)
+    mixer.resume()
+    assert mixer.paused is False
+    second = mixer.mix_block(100)
+    assert mixer.frame_clock == clock + 100
+    scale = first[0, 0] / samples[0]
+    assert np.allclose(second[:, 0], samples[100:200] * scale, atol=1e-5)
+
+
 def test_three_voices_fold_into_chest_register_and_render_rap_and_speech():
     warmup_voices(["Samantha", "Cori", "Moira", "Daniel"])
 

@@ -1,4 +1,4 @@
-from voice_llm.provider import cheaper_inference, openai_api
+from voice_llm.provider import cheaper_inference, director_reasoning_effort, openai_api
 
 
 def test_qwen_on_cheaper_turns_thinking_off_and_uses_max_tokens():
@@ -44,3 +44,11 @@ def test_openai_gpt4_keeps_max_tokens():
 def test_openai_reasoning_series_uses_max_completion_tokens():
     for model in ("o1", "o3-mini", "o4-mini", "gpt-5"):
         assert openai_api("key", model=model).token_param == "max_completion_tokens"
+
+
+def test_director_reasoning_effort_floors_models_that_reject_none():
+    assert director_reasoning_effort("openai", "gpt-6.2-sol") == "low"
+    assert director_reasoning_effort("openai", "gpt-5") == "low"
+    assert director_reasoning_effort("openai", "o3-mini") == "low"
+    assert director_reasoning_effort("openai", "gpt-4.1-mini") == "none"
+    assert director_reasoning_effort("cheaper", "gpt-6.2-sol") == "none"

@@ -6,6 +6,7 @@ import pytest
 
 from voice_llm.chorus import (
     Agent,
+    _pause_command,
     identity_prompt,
     markup_from_segments,
     run_chorus,
@@ -38,6 +39,14 @@ def _agent(name: str, voice: str, complete, tmp_path) -> Agent:
         sing_flush="note",
     )
     return Agent(name, voice, session, system)
+
+
+def test_pause_command_drops_a_stale_hold() -> None:
+    assert _pause_command("1:1", 0) == (1, True)
+    assert _pause_command("2:0", 1) == (2, False)
+    assert _pause_command("1:1", 2) is None
+    assert _pause_command("0", 2) == (2, False)
+    assert _pause_command("1", 0) == (0, True)
 
 
 def test_identity_names_the_singer():

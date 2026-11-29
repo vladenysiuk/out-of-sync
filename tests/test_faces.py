@@ -90,6 +90,46 @@ def test_stretch_keeps_phoneme_order_after_a_trim() -> None:
     assert spans[-1].start + spans[-1].duration == pytest.approx(0.8)
 
 
+def test_pause_freezes_mouths_captions_and_delayed_cues() -> None:
+    stage = FaceStage(["Ada"])
+    stage.schedule(
+        "Ada",
+        [
+            (FaceCue("aa", "happy", 1.2), 0.0, 0.5, 1.0),
+            (FaceCue("mm", "happy", 1.2), 0.5, 0.2, 1.0),
+        ],
+    )
+    stage.schedule_words("Ada", [("hello", 0.0)], delay=0.0, duration=0.5)
+    stage.pause_show()
+    frozen = stage.snapshot()
+    assert frozen["paused"] is True
+    assert frozen["heads"][0]["viseme"] == "aa"
+    later_t = frozen["heads"][0]["timeline"][1]["t"]
+    caption_t = frozen["captions"][0]["t"]
+    time.sleep(0.2)
+    held = stage.snapshot()
+    assert held["heads"][0]["viseme"] == "aa"
+    assert held["heads"][0]["timeline"][1]["t"] == pytest.approx(later_t, abs=0.02)
+    assert held["captions"][0]["t"] == pytest.approx(caption_t, abs=0.02)
+    stage.resume_show()
+    resumed = stage.snapshot()
+    assert resumed["paused"] is False
+    assert resumed["heads"][0]["viseme"] == "aa"
+    assert resumed["heads"][0]["timeline"][1]["t"] == pytest.approx(later_t, abs=0.05)
+
+    cues = FaceStage(["Bea"])
+    cues.show("Bea", FaceCue("aa", None, None), delay=0, duration=1.0)
+    cues.pause_show()
+    cues.show("Bea", FaceCue("oh", None, None), delay=0.05, duration=0.4)
+    time.sleep(0.12)
+    assert cues.snapshot()["heads"][0]["viseme"] == "aa"
+    cues.resume_show()
+    time.sleep(0.12)
+    assert cues.snapshot()["heads"][0]["viseme"] == "oh"
+    cues.reset_heads()
+    assert cues.snapshot()["paused"] is False
+
+
 def test_timeline_reports_the_viseme_active_now() -> None:
     stage = FaceStage(["Ada"])
     stage.schedule(
@@ -149,6 +189,7 @@ def test_state_lists_sockets_and_props() -> None:
     assert heads["Ada"]["sockets"]["right_ear"] == [0.55, 0.05, -0.42]
     assert heads["Ada"]["viseme"] == "rest"
     assert payload["listening"] is False
+    assert payload["debug"] is False
     assert payload["user_text"] is None
     assert payload["you"]["name"] == "You"
     assert payload["you"]["props"] == []
@@ -160,6 +201,8 @@ def test_state_lists_sockets_and_props() -> None:
     assert b"<canvas" in page
     assert b"three-vrm" in page
     assert b'id="wardrobe"' in page
+    assert b'id="plates" hidden' in page
+    assert b'id="btn-pause"' in page
     assert b'id="pip"' in page
     assert b"tasks-vision" in page
     assert stage.handle("/missing")[0] == 404
@@ -192,6 +235,13 @@ def test_show_holds_a_syllable_then_rests() -> None:
     stage.close()
 
 
+def test_debug_flag_is_off_unless_requested() -> None:
+    plain, _, _ = parse_args(["--no-faces"])
+    assert plain.debug is False
+    flagged, _, _ = parse_args(["--no-faces", "--debug"])
+    assert flagged.debug is True
+
+
 def test_reset_head_and_backstage_notes_respect_show_notes() -> None:
     stage = FaceStage(["Ada", "Bea"], show_notes=True)
     stage.show("Ada", FaceCue("aa", "happy", 1.1), delay=0, duration=5.0)
@@ -213,6 +263,9 @@ def test_reset_head_and_backstage_notes_respect_show_notes() -> None:
     hidden = FaceStage(["Ada", "Bea"], show_notes=False)
     hidden.add_note("Ada", "Bea", "Secret")
     assert hidden.snapshot()["notes"] == []
+
+    shown = FaceStage(["Ada"], debug=True)
+    assert shown.snapshot()["debug"] is True
 
 
 def test_stage_serves_a_local_vrm(tmp_path) -> None:
@@ -293,12 +346,12 @@ def test_stage_serves_motion_clips() -> None:
     assert stage.handle("/motions/not_a_motion.vrma")[0] == 404
     motions = {item["id"]: item for item in stage.snapshot()["motions"]}
     assert list(motions) == [
-        "idle", "walk", "dance", "show", "wave", "peace", "shoot", "spin", "pose", "squat",
+        "idle", "walk", "dance", "show", "peace", "shoot", "spin", "pose", "squat",
         "nyancat",
     ]
     assert motions["dance"]["url"] == "/motions/dance.vrma"
     assert motions["dance"]["kind"] == "clip"
-    assert motions["wave"]["url"] == "/motions/VRMA_02.vrma"
+    assert "wave" not in motions
     assert motions["squat"]["url"] == "/motions/VRMA_07.vrma"
     assert motions["nyancat"]["kind"] == "effect"
     assert motions["nyancat"]["url"] is None
@@ -339,9 +392,11 @@ def test_prepare_motion_clip_keeps_rotations_and_unwraps_vrm0() -> None:
     const vrm0 = { tracks: [{ name: "hips.quaternion", values: [1, 2, 3, 4] }] };
     prepareMotionClip(vrm0, "0");
     if (vrm0.tracks[0].values.join(",") !== "-1,2,-3,4") throw new Error(vrm0.tracks[0].values.join(","));
-    const lowerArm = { name: "Normalized_J_Bip_L_LowerArm" };
+    const upperArm = { name: "Normalized_J_Bip_L_UpperArm" };
+    const lowerArm = { name: "Normalized_J_Bip_L_LowerArm", position: { x: 1, y: 0, z: 0 } };
     const hand = { name: "Normalized_J_Bip_L_Hand", position: { x: 1, y: 0, z: 0 } };
     const fake = { humanoid: { getNormalizedBoneNode: function (name) {
+      if (name === "leftUpperArm") return upperArm;
       if (name === "leftLowerArm") return lowerArm;
       if (name === "leftHand") return hand;
       return null;
@@ -351,6 +406,12 @@ def test_prepare_motion_clip_keeps_rotations_and_unwraps_vrm0() -> None:
     const swung = twist.tracks[0].values;
     if (Math.abs(swung[0]) > 1e-6 || Math.abs(swung[1]) > 1e-6 || Math.abs(swung[2]) > 1e-6 || Math.abs(swung[3] - 1) > 1e-6) {
       throw new Error(swung.join(","));
+    }
+    const hinge = { tracks: [{ name: "Normalized_J_Bip_L_UpperArm.quaternion", values: [0.70710678118, 0, 0, 0.70710678118] }] };
+    prepareMotionClip(hinge, "1", fake);
+    const kept = hinge.tracks[0].values;
+    if (Math.abs(kept[0] - 0.70710678118) > 1e-6 || Math.abs(kept[1]) > 1e-6 || Math.abs(kept[2]) > 1e-6 || Math.abs(kept[3] - 0.70710678118) > 1e-6) {
+      throw new Error(kept.join(","));
     }
     """
     completed = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
@@ -579,6 +640,16 @@ def test_props_post_over_http() -> None:
         stage.close()
 
 
+def test_stage_starts_at_cambridge_river_with_camera_and_gestures_off() -> None:
+    stage = FaceStage(["Ada"], camera=True, gestures=False, place="cambridge_river")
+    snap = stage.snapshot()
+    assert snap["camera"] is True
+    assert snap["gestures"] is False
+    assert snap["place"]["id"] == "cambridge_river"
+    assert snap["place"]["url"] == "/places/cambridge_river.jpg"
+    assert stage.current_place() == "cambridge_river"
+
+
 def test_stage_camera_config_and_flags(tmp_path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
@@ -592,6 +663,27 @@ def test_stage_camera_config_and_flags(tmp_path) -> None:
     assert enabled.stage_camera is True
     disabled, _topic, _limit = parse_args(["--camera", "--no-camera"])
     assert disabled.stage_camera is False
+
+    opening = tmp_path / "opening.toml"
+    opening.write_text(
+        '[stage]\ncamera = true\ngestures = false\nplace = "cambridge_river"\n'
+    )
+    opened = load_config(opening, tmp_path)
+    assert opened.stage_camera is True
+    assert opened.stage_gestures is False
+    assert opened.stage_place == "cambridge_river"
+
+    bare = tmp_path / "bare.toml"
+    bare.write_text("[stage]\nenabled = true\n")
+    defaults = load_config(bare, tmp_path)
+    assert defaults.stage_camera is False
+    assert defaults.stage_gestures is False
+    assert defaults.stage_place == "studio"
+
+    missing = tmp_path / "missing-place.toml"
+    missing.write_text('[stage]\nplace = "not_a_place"\n')
+    with pytest.raises(ValueError, match="unknown stage place"):
+        load_config(missing, tmp_path)
 
 
 def test_no_stage_flag_disables_the_page() -> None:
@@ -1182,6 +1274,30 @@ def test_stage_web_chat_hush_and_mic_routes(tmp_path) -> None:
     status, _, _ = stage.handle_post("/chat/hush", b"{}")
     assert status == 200
     assert events[-1] == ("hush", "")
+
+    status, _, raw = stage.handle_post("/chat/pause", b"{}")
+    assert status == 200
+    paused = json.loads(raw)
+    assert paused["paused"] is True
+    assert paused["pause_gen"] == 1
+    assert events[-1] == ("pause", "1:1")
+    status, _, raw = stage.handle_post("/chat/pause", b"{}")
+    assert status == 200
+    resumed = json.loads(raw)
+    assert resumed["paused"] is False
+    assert resumed["pause_gen"] == 2
+    assert events[-1] == ("pause", "2:0")
+
+    status, _, raw = stage.handle_post("/chat/pause", b'{"hold": false}')
+    assert status == 200
+    again = json.loads(raw)
+    assert again["paused"] is False
+    assert again["pause_gen"] == 3
+    assert events[-1] == ("pause", "3:0")
+    status, _, raw = stage.handle_post("/chat/pause", b'{"hold": true}')
+    assert json.loads(raw)["paused"] is True
+    status, _, raw = stage.handle_post("/chat/pause", b'{"hold": false}')
+    assert json.loads(raw)["paused"] is False
 
     status, _, raw = stage.handle_post("/mic", b'{"mode": "auto"}')
     assert status == 200

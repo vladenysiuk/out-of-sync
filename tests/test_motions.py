@@ -20,10 +20,11 @@ def _feed(text: str) -> list:
 
 def test_available_motions_are_the_clips_on_disk() -> None:
     assert available_motion_ids() == (
-        "idle", "walk", "dance", "show", "wave", "peace", "shoot", "spin", "pose", "squat", "nyancat",
+        "idle", "walk", "dance", "show", "peace", "shoot", "spin", "pose", "squat", "nyancat",
     )
     prompt = motion_prompt()
-    assert "idle, walk, dance, show, wave, peace, shoot, spin, pose, squat, nyancat" in prompt
+    assert "idle, walk, dance, show, peace, shoot, spin, pose, squat, nyancat" in prompt
+    assert "wave" not in prompt
     assert "nyancat sends a cat flying across the screen" in prompt
     assert "Use a motion often whenever the moment fits" in prompt
     assert "moonwalk" not in prompt
@@ -150,7 +151,7 @@ def test_stage_plays_a_motion_on_the_named_singer() -> None:
         item["function"] for item in tools if item["function"]["name"] == "play_stage_motion"
     )
     assert motion_tool["parameters"]["properties"]["motion"]["enum"] == [
-        "idle", "walk", "dance", "show", "wave", "peace", "shoot", "spin", "pose", "squat",
+        "idle", "walk", "dance", "show", "peace", "shoot", "spin", "pose", "squat",
         "nyancat", "rest",
     ]
     assert motion_tool["parameters"]["properties"]["direction"]["enum"] == ["forward", "backward"]

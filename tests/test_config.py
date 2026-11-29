@@ -18,6 +18,7 @@ def test_load_repo_config_selects_named_prompt():
     assert config.model == raw["providers"][config.provider]["model"]
     assert config.director_model == raw["providers"][config.provider]["director_model"]
     assert config.max_tokens == raw["max_tokens"]
+    assert config.debug is False
     assert config.max_turns == raw["max_turns"]
     prompt_name = raw["system_prompt"]
     assert path == root / raw["system_prompts"][prompt_name]
@@ -169,6 +170,8 @@ def test_open_provider_falls_back_with_the_other_profiles_model(tmp_path: Path):
     assert provider.fallback.token_param == "max_tokens"
     assert provider.fallback.thinking_extra_body is None
     assert provider.fallback.request_kwargs() == {"stream_options": {"include_usage": True}}
+    assert provider.completion_kwargs(8)["reasoning_effort"] == "none"
+    assert provider.fallback.completion_kwargs(8)["reasoning_effort"] == "none"
 
     openai_only = tmp_path / "openai.env"
     openai_only.write_text("API_OPENAI=oai\n")
@@ -177,7 +180,28 @@ def test_open_provider_falls_back_with_the_other_profiles_model(tmp_path: Path):
     assert alone.name == "openai"
     assert alone.model == "gpt-4.1-mini"
     assert alone.fallback is None
+    assert "reasoning_effort" not in alone.completion_kwargs(8)
 
     with pytest.raises(RuntimeError, match="API_CHEAPER_INFERENCE"):
         config.provider = "cheaper"
         config.open_provider(openai_only)
+
+
+def test_openai_gpt6_director_sends_low_reasoning_effort(tmp_path: Path):
+    env = tmp_path / "hosts.env"
+    env.write_text("API_OPENAI=oai\n")
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        "\n".join(
+            [
+                'provider = "openai"',
+                "[providers.openai]",
+                'model = "gpt-6.2-sol"',
+                'director_model = "gpt-6.2-sol"',
+            ]
+        )
+    )
+    director = load_config(config_file, tmp_path).open_provider(env, director=True)
+    assert director.completion_kwargs(8)["reasoning_effort"] == "low"
+    singer = load_config(config_file, tmp_path).open_provider(env, director=False)
+    assert "reasoning_effort" not in singer.completion_kwargs(8)

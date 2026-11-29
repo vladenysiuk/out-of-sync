@@ -23,6 +23,9 @@ log = logging.getLogger("voice_llm")
 ContentFn = Callable[[Provider, list[dict], "Turn | None"], AsyncIterator[str]]
 
 FIRST_TOKEN_TIMEOUT = 3.0
+# The director answers with one JSON object. Thinking is off, but a slow
+# gateway still gets longer than a singer's first syllable.
+DIRECTOR_FIRST_TOKEN_TIMEOUT = 12.0
 # Later gaps must survive a provider pause. A 2s cap was cancelling live replies.
 INTER_TOKEN_TIMEOUT = 20.0
 MAX_BACKOFF = 0.4
@@ -253,11 +256,11 @@ class Session:
 
     async def warmup(self) -> None:
         """Open the connection with a one-token streamed request."""
-        stream = await self.client.chat.completions.create(
-            model=self.provider.model,
-            messages=[{"role": "user", "content": "ping"}],
-            stream=True,
-            **self.provider.completion_kwargs(1),
+        stream = await self._open_stream(
+            self.provider,
+            [{"role": "user", "content": "ping"}],
+            None,
+            limit=1,
         )
         try:
             async for _chunk in stream:
@@ -406,13 +409,20 @@ class Session:
                 self._finish_stats(stats)
                 raise
             except (FirstTokenTimeout, StallTimeout) as exc:
+                giving_up = bool(attempt or self.fallback is None or count)
                 if isinstance(exc, StallTimeout):
                     log.warning(
                         "stream stalled for more than %.2fs between tokens on %s",
                         self.inter_token_timeout,
                         provider.name,
                     )
-                if attempt or self.fallback is None or count:
+                elif giving_up:
+                    log.warning(
+                        "no content token within %.2fs on %s",
+                        self.first_token_timeout,
+                        provider.name,
+                    )
+                if giving_up:
                     stats.segments = count
                     self._finish_stats(stats)
                     raise
@@ -453,9 +463,15 @@ class Session:
                     stats.gaps.append((now - last) * 1000)
                     raise StallTimeout() from exc
                 now = time.perf_counter()
-                if last is None:
+                # Empty yields are reasoning-token heartbeats. They keep a live
+                # think-stream from burning the first-token budget, and a socket
+                # that sends nothing still dies at that budget.
+                if not text:
+                    last = now
+                    continue
+                if stats.ttft_ms is None:
                     stats.ttft_ms = (now - sent) * 1000
-                else:
+                if last is not None:
                     stats.gaps.append((now - last) * 1000)
                 last = now
                 stats.token_count += 1
@@ -473,8 +489,9 @@ class Session:
     ) -> AsyncIterator[str]:
         if self._complete is not None:
             async for text in self._complete(provider, messages, turn):
-                if text:
-                    yield text
+                if text is None:
+                    continue
+                yield text
             return
 
         think = ThinkFilter()
@@ -496,9 +513,12 @@ class Session:
                 delta = choices[0].delta
                 _absorb_tool_calls(tool_calls, delta)
                 reasoning = _delta_reasoning(delta)
+                content = getattr(delta, "content", None)
                 if reasoning and reasoning.strip() and not content_seen:
                     stats.reasoning_before_content = True
-                content = getattr(delta, "content", None)
+                    if not content:
+                        yield ""
+                        continue
                 if not content:
                     continue
                 visible = think.feed(content)
@@ -535,8 +555,15 @@ class Session:
                 turn.stream = None
             await close_stream(stream)
 
-    async def _open_stream(self, provider: Provider, messages: list[dict], tools: list | None) -> object:
-        kwargs = provider.completion_kwargs(self.max_tokens)
+    async def _open_stream(
+        self,
+        provider: Provider,
+        messages: list[dict],
+        tools: list | None,
+        *,
+        limit: int | None = None,
+    ) -> object:
+        kwargs = provider.completion_kwargs(self.max_tokens if limit is None else limit)
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
@@ -549,7 +576,21 @@ class Session:
                 **kwargs,
             )
         except APIStatusError as exc:
-            if not tools or exc.status_code != 400:
+            if exc.status_code != 400:
+                raise
+            if "reasoning_effort" in kwargs:
+                kwargs.pop("reasoning_effort", None)
+                try:
+                    return await client.chat.completions.create(
+                        model=provider.model,
+                        messages=messages,
+                        stream=True,
+                        **kwargs,
+                    )
+                except APIStatusError as retry_exc:
+                    if retry_exc.status_code != 400 or "tools" not in kwargs:
+                        raise
+            if "tools" not in kwargs:
                 raise
             kwargs.pop("tools", None)
             kwargs.pop("tool_choice", None)

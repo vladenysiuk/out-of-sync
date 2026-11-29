@@ -378,6 +378,111 @@ async def test_director_yield_stops_echo_loops_and_resumes_on_next_user_utteranc
     assert ("Bea", "One more song coming right up!") in chunks
 
 
+@pytest.mark.asyncio
+async def test_director_timeout_keeps_user_cue_and_does_not_loop(tmp_path, caplog):
+    """A late director still hands the user's line to the next singer, once."""
+    ada_calls = 0
+
+    async def director_fn(_prov, _messages, _turn):
+        await asyncio.sleep(1)
+        yield '{"action":"sing","title":"too late"}'
+
+    async def ada(_prov, messages, _turn):
+        nonlocal ada_calls
+        ada_calls += 1
+        assert "move the stage to Cambridge and then continue" in messages[1]["content"]
+        yield "Cambridge it is. King's College, from the top."
+
+    async def silent(_prov, _messages, _turn):
+        if False:
+            yield ""
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", silent, tmp_path),
+        _performer("Cal", "Moira", silent, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    director.first_token_timeout = 0.05
+    printed: list[str] = []
+    chunks = [("You", "move the stage to Cambridge and then continue")]
+
+    with caplog.at_level("WARNING"):
+        await asyncio.wait_for(
+            run_chorus(
+                agents,
+                chunks,
+                director=director,
+                synthesize=lambda _take, _v: _const_wav(0.05, 0.2),
+                play=lambda _w: None,
+                mode="channels",
+                show_notes=True,
+                write=printed.append,
+                max_utterances=1,
+            ),
+            timeout=3,
+        )
+
+    assert ada_calls == 1
+    notes = "".join(printed)
+    assert "[director -> Ada] speak — move the stage to Cambridge and then continue" in notes
+    assert "director timed out before first token; rotating" in caplog.text
+    assert "Traceback" not in caplog.text
+    assert ("Ada", "Cambridge it is. King's College, from the top.") in chunks
+
+
+@pytest.mark.asyncio
+async def test_director_timeout_with_empty_reply_yields(tmp_path):
+    """When rotation also produces nothing, the show waits instead of retrying Ada."""
+    calls = {"director": 0, "Ada": 0}
+
+    async def director_fn(_prov, _messages, _turn):
+        calls["director"] += 1
+        await asyncio.sleep(1)
+        yield "{}"
+
+    async def ada(_prov, _messages, _turn):
+        calls["Ada"] += 1
+        if False:
+            yield ""
+
+    async def silent(_prov, _messages, _turn):
+        if False:
+            yield ""
+
+    agents = [
+        _performer("Ada", "Samantha", ada, tmp_path),
+        _performer("Bea", "Cori", silent, tmp_path),
+        _performer("Cal", "Moira", silent, tmp_path),
+    ]
+    director = _director_session(director_fn, tmp_path)
+    director.first_token_timeout = 0.05
+    printed: list[str] = []
+    chunks = [("You", "move the stage to Cambridge and then continue")]
+
+    task = asyncio.create_task(
+        run_chorus(
+            agents,
+            chunks,
+            director=director,
+            synthesize=lambda _take, _v: _const_wav(0.05, 0.2),
+            play=lambda _w: None,
+            mode="channels",
+            show_notes=True,
+            write=printed.append,
+        )
+    )
+    for _ in range(40):
+        if any("your turn" in piece for piece in printed):
+            break
+        await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert calls == {"director": 1, "Ada": 1}
+    assert any("your turn" in piece for piece in printed)
+
+
 def test_director_config_cli_and_pure_performer_prompt(tmp_path):
     sys_prompt = performer_identity_prompt("Base.", "Ada", ["Ada", "Bea", "Cal"])
     assert "[note" not in sys_prompt

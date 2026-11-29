@@ -19,9 +19,18 @@ def _feed(text: str) -> list:
 
 
 def test_available_places_are_the_photos_on_disk() -> None:
-    assert available_place_ids() == ("tokyo", "seoul", "taipei", "singapore", "hong_kong")
+    assert available_place_ids() == (
+        "tokyo",
+        "seoul",
+        "taipei",
+        "singapore",
+        "hong_kong",
+        "cambridge_river",
+        "cambridge_kings",
+        "guangzhou",
+    )
     prompt = place_prompt()
-    assert "tokyo, seoul, taipei, singapore, hong_kong" in prompt
+    assert "tokyo, seoul, taipei, singapore, hong_kong, cambridge_river, cambridge_kings, guangzhou" in prompt
     assert "kyoto" not in prompt
     assert "[travel place=tokyo]" in performer_identity_prompt("Base.", "Ada", ["Ada", "Bea", "Cal"])
 
@@ -88,5 +97,8 @@ def test_stage_changes_the_shared_backdrop() -> None:
         "taipei",
         "singapore",
         "hong_kong",
+        "cambridge_river",
+        "cambridge_kings",
+        "guangzhou",
         "studio",
     ]

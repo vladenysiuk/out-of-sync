@@ -31,7 +31,7 @@ from voice_llm.motions import MotionCue, motion_prompt, schedule_stage_motion
 from voice_llm.places import PlaceCue, place_prompt, schedule_stage_place
 from voice_llm.props import PROP_PROMPT, PropMove, schedule_stage_prop
 from voice_llm.provider import SPECS, profile_of
-from voice_llm.session import Session
+from voice_llm.session import DIRECTOR_FIRST_TOKEN_TIMEOUT, Session
 from voice_llm.stage_log import channel_identity_prompt, performer_identity_prompt
 from voice_llm.sing import (
     RAP_BEAT_SECONDS,
@@ -308,6 +308,7 @@ def build_director(config: ChatConfig, root: Path | None = None) -> Session | No
         system_prompt="",
         max_tokens=320,
         max_turns=config.max_turns,
+        first_token_timeout=DIRECTOR_FIRST_TOKEN_TIMEOUT,
     )
 
 
@@ -424,6 +425,24 @@ async def _collect_utterance(user_events: asyncio.Queue[UserEvent]) -> UserEvent
         if event.kind == "barge_in":
             continue
         return event
+
+
+def _pause_command(text: str, applied: int) -> tuple[int, bool] | None:
+    """Parse a pause event into ``(generation, want_paused)``.
+
+    A stamp older than ``applied`` is ignored so a late pause cannot freeze
+    the show after a newer resume. Unstamped ``"1"`` / ``"0"`` events still apply.
+    """
+    raw = text or ""
+    gen = 0
+    flag = raw
+    colon = raw.find(":")
+    if colon > 0 and raw[:colon].isdigit():
+        gen = int(raw[:colon])
+        flag = raw[colon + 1 :]
+    if gen and gen < applied:
+        return None
+    return (gen or applied, flag != "0")
 
 
 def _transcript_words(text: str, names: list[str]) -> str:
@@ -565,6 +584,7 @@ async def run_chorus(
         names = [agent.name for agent in agents]
         chorus_task: asyncio.Task[None] | None = None
         paused_for_user = not bool(chunks)
+        last_pause_gen = 0
 
         def _apply_control_event(ctrl: UserEvent) -> None:
             nonlocal current_order, paused_for_user
@@ -583,6 +603,33 @@ async def run_chorus(
                 label = "new chat" if ctrl.kind == "new_chat" else ctrl.kind.replace("_", " ")
                 write(f"\n[{label}]\n")
             paused_for_user = True
+
+        def _apply_pause(ctrl: UserEvent) -> None:
+            nonlocal last_pause_gen
+            command = _pause_command(ctrl.text, last_pause_gen)
+            if command is None:
+                return
+            last_pause_gen, want = command
+            stage_paused = bool(getattr(stage, "paused", False))
+            if stage is not None and stage_paused != want:
+                method = getattr(stage, "pause_show" if want else "resume_show", None)
+                if callable(method):
+                    method()
+                    return
+            if active_mixer is not None:
+                if want:
+                    active_mixer.pause()
+                else:
+                    active_mixer.resume()
+
+        def _resume_performance() -> None:
+            if stage is not None and getattr(stage, "paused", False):
+                resume_show = getattr(stage, "resume_show", None)
+                if callable(resume_show):
+                    resume_show()
+                    return
+            if active_mixer is not None and getattr(active_mixer, "paused", False):
+                active_mixer.resume()
 
         while max_utterances is None or spoken[0] < max_utterances:
             if chorus_task is None and not paused_for_user:
@@ -607,6 +654,11 @@ async def run_chorus(
                     continue
 
                 event = event_task.result()
+
+                if event.kind == "pause":
+                    _apply_pause(event)
+                    keep_chorus = True
+                    continue
 
                 if event.kind in ("hush", "new_chat", "select_chat", "delete_chat"):
                     if chorus_task is not None:
@@ -633,6 +685,10 @@ async def run_chorus(
                             _stage_set_listening(stage, False)
                             if event.kind == "eof":
                                 return
+                            if event.kind == "pause":
+                                _apply_pause(event)
+                                keep_chorus = True
+                                continue
                             if event.kind in ("hush", "new_chat", "select_chat", "delete_chat"):
                                 _apply_control_event(event)
                                 continue
@@ -657,6 +713,7 @@ async def run_chorus(
                         after_speaker=last_speaker,
                     )
                     paused_for_user = False
+                    _resume_performance()
                     continue
 
                 if event.kind == "barge_in" and event.source != "stdin":
@@ -693,6 +750,10 @@ async def run_chorus(
                     _stage_set_listening(stage, False)
                     if event.kind == "eof":
                         return
+                    if event.kind == "pause":
+                        _apply_pause(event)
+                        keep_chorus = True
+                        continue
                     if event.kind in ("hush", "new_chat", "select_chat", "delete_chat"):
                         _apply_control_event(event)
                         continue
@@ -713,11 +774,13 @@ async def run_chorus(
                         after_speaker=last_speaker,
                     )
                     paused_for_user = False
+                    _resume_performance()
                 else:
                     addressed_ref[0] = None
                     _stage_set_listening(stage, False)
                     current_order = _rotate_agents(agents, after_speaker=last_speaker)
                     paused_for_user = False
+                    _resume_performance()
             finally:
                 if not event_task.done():
                     event_task.cancel()
@@ -1174,7 +1237,7 @@ async def run_from_config(
                     mixer=mixer,
                     simultaneous=use_channels,
                     mode=active_mode,
-                    show_notes=config.show_notes,
+                    show_notes=config.show_notes and config.debug,
                     max_turns=config.max_turns,
                     max_utterances=max_utterances,
                     stage=stage,
@@ -1227,7 +1290,10 @@ def _open_stage(config: ChatConfig) -> FaceStage | None:
         chat_dir=root / "chats",
         recordings_dir=root / "recordings",
         camera=config.stage_camera,
-        show_notes=config.show_notes,
+        gestures=config.stage_gestures,
+        place=config.stage_place,
+        show_notes=config.show_notes and config.debug,
+        debug=config.debug,
         port=config.stage_port,
         persist_custom_vrm=True,
     )
@@ -1299,6 +1365,11 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
     parser.add_argument(
         "--director-model",
         help="Model id for backstage Director, overriding config.toml.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Show singer name plates and backstage notes on the stage and in the terminal.",
     )
     parser.add_argument(
         "--show-notes",
@@ -1375,6 +1446,8 @@ def parse_args(argv: list[str] | None = None) -> tuple[ChatConfig, str | None, i
         config.chorus_simultaneous = False
     if args.director_enabled is not None:
         config.director_enabled = bool(args.director_enabled)
+    if args.debug:
+        config.debug = True
     if args.show_notes is not None:
         config.show_notes = bool(args.show_notes)
     if args.no_stage:
